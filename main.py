@@ -38,10 +38,17 @@
 #     so three 30% positions are one ~90% bet, and a single gap candle
 #     would take ~36% of equity. The cap is the pre-committed limit on
 #     that damage; no exit rule can undo a gap that has already printed.
+#     SIZE=22 with a 45% cap (two legal positions, ~45% worst-case
+#     exposure) was chosen over 30/60 and 30/45 on the calibration set in
+#     validate.py under an explicit objective (see STRATEGY.md): a 45%
+#     cap at size 30 silently becomes a single-asset bot, because the
+#     second entry's room (15%) is below the legal 20% minimum order.
 #   * SELL 100% when the close falls back to the slow SMA (regime break) or
 #     TRAIL below the position's peak close (trailing stop). Once per
 #     position, at TP above the entry price, it banks part of the position
-#     (a TP_PCT sell) and lets the runner ride.
+#     (a TP_PCT sell) and lets the runner ride. The take-profit is marked
+#     done only when its sell actually fills: marking it at decision time
+#     loses the exit forever if the sell is rejected for a missing candle.
 #   * INSURANCE: the bar for a prize is at least one filled trade of the
 #     bot's own; forced final liquidation does not count. If no trade has
 #     filled by step INSURE_STEP, the bot buys 20% of the asset with the
@@ -54,8 +61,15 @@
 #     rotates away from every line that could act on it.) If the planned
 #     asset has no candle that step, or the order is rejected for a missing
 #     next candle, it replans from the next completed snapshot and retries;
-#     from step INSURE_URGENT it buys the first asset line it sees, so a
-#     fill is secured while steps remain.
+#     from step INSURE_URGENT it buys the first asset line it sees. The
+#     window opens at step 272 (planned winner) and turns urgent at 276,
+#     giving 15 attempt steps instead of 11, so several consecutive
+#     missing candles, repeated fill-step rejections, or a late total
+#     blackout still leave a fill. It is not an absolute guarantee: an
+#     order fills only if its asset prints the next candle too, so if no
+#     asset prints two consecutive candles inside steps 272-287 (e.g.
+#     one isolated candle then blackout), no order can fill and no bot
+#     could trade; the claim in the docs is stated with that limit.
 #   * BRAKE: if tracked equity at completed steps falls BRAKE below its
 #     peak for BRAKE_CONFIRM completed steps running, it sells every
 #     position (one order at a time) and stops entering for COOLDOWN steps,
@@ -104,13 +118,13 @@ PARAMS = {
     "exit_confirm": 1,  # exit signals must hold for this many steps running
     "tp": 0.05,         # take-profit: 0 disables; else sell TP_PCT at this gain
     "tp_pct": 20,       # sell pct for the take-profit
-    "size": 30,         # buy size, percent of total holdings
-    "max_exposure_pct": 60,  # aggregate position value cap, % of equity
+    "size": 22,         # buy size, percent of total holdings
+    "max_exposure_pct": 45,  # aggregate position value cap, % of equity
     "brake": 0.03,      # completed-step equity drawdown that triggers brake
     "brake_confirm": 2,  # ... holding for this many completed steps running
     "cooldown": 24,     # brake length in steps (6h)
-    "insure_step": 276,  # if no trade has filled by this step, plan insurance
-    "insure_urgent": 283,  # from here, buy first asset line seen if unfilled
+    "insure_step": 272,  # if no trade has filled by this step, plan insurance
+    "insure_urgent": 276,  # from here, buy first asset line seen if unfilled
 }
 
 HOLD = {"action": "hold"}
@@ -139,8 +153,10 @@ class Bot:
         self.latest_step = {}  # asset -> step of latest close
         self.closes = {}  # asset -> {step: close}
         # At most one unresolved order, ever:
-        # {"asset","side","t","step","amount","insurance"}; amount is spend
-        # (buy) or quantity (sell), exactly as the grader will settle it.
+        # {"asset","side","t","step","amount","insurance","tp"}; amount is
+        # spend (buy) or quantity (sell), exactly as the grader settles it.
+        # "tp" marks a take-profit sell so tp_done is set on fill, not on
+        # decision (a rejected TP sell must retry, not vanish).
         self.pending = None
         self.position = {}  # asset -> {"peak","entry","tp_done","insurance"}
         self.streak = {}    # asset -> steps close beat SMA x (1+theta)
@@ -213,6 +229,9 @@ class Bot:
             self.qty[asset] = self.qty.get(asset, 0) - pend["amount"]
             if self.qty.get(asset, 0) <= 0:
                 self.position.pop(asset, None)
+            elif pend.get("tp") and asset in self.position:
+                # Mark the take-profit done only now that it has filled.
+                self.position[asset]["tp_done"] = True
             self.filled_trades += 1
         self.pending = None
 
@@ -304,8 +323,8 @@ class Bot:
                 best, best_roc = a, roc
         if best is None:
             # No aligned snapshot (e.g. every asset missing last step):
-            # fall back to latest closes; urgency rule still guarantees
-            # an attempt near the end.
+            # fall back to latest closes; the urgency rule still forces
+            # an attempt on the first line seen from INSURE_URGENT.
             for a in UNIVERSE:
                 if a in self.latest:
                     roc = 0.0
@@ -397,7 +416,7 @@ class Bot:
                 if 0 < want <= self.btc:
                     self.pending = {"asset": asset, "side": "buy", "t": t,
                                     "step": self.step, "amount": want,
-                                    "insurance": True}
+                                    "insurance": True, "tp": False}
                     self.insurance_plan = None
                     return {"action": "buy", "pct": 20}
 
@@ -408,8 +427,10 @@ class Bot:
                 return HOLD  # held to the end; brake above still applies
             if p["tp"] > 0 and not pos.get("tp_done", False) \
                     and close >= pos["entry"] * (1.0 + p["tp"]):
-                pos["tp_done"] = True
-                return self._sell(asset, p["tp_pct"], t)
+                # tp_done is set in _apply_pending_fill when this sell
+                # fills; if it is rejected (missing candle) the pending
+                # order expires and this branch simply fires again.
+                return self._sell(asset, p["tp_pct"], t, tp=True)
             if self.below_streak.get(asset, 0) >= p["exit_confirm"]:
                 return self._sell(asset, 100, t)
             if self.trail_streak.get(asset, 0) >= p["exit_confirm"]:
@@ -438,10 +459,10 @@ class Bot:
             return HOLD
         self.pending = {"asset": asset, "side": "buy", "t": t,
                         "step": self.step, "amount": want,
-                        "insurance": False}
+                        "insurance": False, "tp": False}
         return {"action": "buy", "pct": pct}
 
-    def _sell(self, asset, pct, t):
+    def _sell(self, asset, pct, t, tp=False):
         """Sell pct% of total holdings (100 closes the position in
         practice: the amount asked exceeds any single position). Records
         the single pending sell so no other order is sized meanwhile."""
@@ -456,7 +477,8 @@ class Bot:
             return HOLD
         q = min(q, left)
         self.pending = {"asset": asset, "side": "sell", "t": t,
-                        "step": self.step, "amount": q, "insurance": False}
+                        "step": self.step, "amount": q, "insurance": False,
+                        "tp": tp}
         return {"action": "sell", "pct": pct}
 
 
