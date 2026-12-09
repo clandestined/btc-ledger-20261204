@@ -16,6 +16,12 @@ grader's ledger, plus hard checks for the failure modes that matter:
     the insurance window for any order to fill;
   * take-profit: a TP sell rejected for a missing candle must retry and
     fill (tp_done is marked on fill, not on decision);
+  * stale pending: an order whose asset vanishes at its due step must
+    expire in that same step once a later asset's line (ETH, SOL, RAY
+    order) proves the candle missing, so the other assets can still act
+    (insurance buy at step 285, asset missing at 286, fill via SOL);
+  * peak init: a position's peak starts at the fill open, not the
+    pre-entry close, so a gap-down entry does not instantly trail-stop;
   * determinism: two runs over the same window, byte-identical decisions;
   * gap: a -40% one-candle gap after a rally (drawdown is bounded by the
     exposure cap, not by the brake, which can only react afterwards).
@@ -421,6 +427,42 @@ def checks():
           f"rejected={r['rejected']} tp_done={tp_done} "
           f"{'OK' if good else 'FAIL'}")
 
+    # Stale-pending same-step expiry regression: no lines at all in
+    # steps 272-284, so the urgent insurance buy lands on the first line
+    # seen at step 285 (ETH). ETH is then missing at the due step 286
+    # while SOL/RAY print at 286-287. The SOL line at 286 proves ETH's
+    # candle missing (ETH, SOL, RAY order), so the dead order must
+    # expire in-step and SOL must buy at 286 and fill at 287. Before
+    # the fix the stale order blocked SOL/RAY at 286, expired only at
+    # the 287 transition, and the window ended with zero trades.
+    steps = uniform(-0.10)
+    drop = {(k, a) for k in range(272, 285) for a in UNIVERSE}
+    drop.add((286, "ETH"))
+    steps = [[cd for cd in step if (k, cd["asset"]) not in drop]
+             for k, step in enumerate(steps)]
+    r, _, _ = run_bot(steps)
+    good = r["trades"] == 1 and r["rejected"] == 1
+    ok &= good
+    print(f"stale pending expires same-step (ETH buy 285, missing 286, "
+          f"SOL fills): trades={r['trades']} rejected={r['rejected']} "
+          f"score={r['score']:.4f} {'OK' if good else 'FAIL'}")
+
+    # Peak initialisation: fill open below the pre-entry close (gap-down
+    # entry). Peak must be the fill open; the old prev-close peak would
+    # put the trailing-stop line above the entry price itself.
+    bot = botmod.Bot()
+    bot.latest["ETH"] = int(0.030 * PBTC)  # pre-entry close
+    bot.pending = {"asset": "ETH", "side": "buy", "t": BASE_T, "step": 0,
+                   "amount": PBTC // 5, "insurance": False, "tp": False}
+    fill_open = int(0.027 * PBTC)
+    bot._apply_pending_fill(fill_open)
+    pos = bot.position.get("ETH", {})
+    good = pos.get("peak") == fill_open and pos.get("entry") == fill_open
+    ok &= good
+    print(f"peak initialised to fill open on gap-down entry: "
+          f"peak={pos.get('peak')} fill_open={fill_open} "
+          f"{'OK' if good else 'FAIL'}")
+
     # Determinism on a noisy window.
     steps = synth(424242, "rally_crash")
     _, d1, _ = run_bot(steps)
@@ -481,7 +523,7 @@ def checks():
           f"trades={r['trades']} {'OK' if good else 'FAIL'}")
 
     # Gap crash exposure bound, size/cap configs for the record.
-    for size, cap in ((30, 60), (30, 45), (22, 45)):
+    for size, cap in ((30, 60), (30, 45), (22, 45), (20, 41)):
         rows = [run_bot(synth(20000 + 1000 * s, "gap_crash"),
                         {"size": size, "max_exposure_pct": cap})[0]
                 for s in range(10)]
@@ -507,10 +549,11 @@ def calibration(kit_dir=None):
     practice = load_practice(kit_dir) if kit_dir else None
     variants = []
     for min_sma in (96, 128, 160, 192):
-        variants.append((f"min_sma={min_sma} size=22 cap=45",
+        variants.append((f"min_sma={min_sma} size=20 cap=41",
                          {"min_sma": min_sma}))
-    # Exposure-cap decision set (defaults are size=22 cap=45).
-    for size, cap in ((30, 45), (30, 50), (30, 60), (22, 45), (20, 40)):
+    # Exposure-cap decision set (defaults are size=20 cap=41).
+    for size, cap in ((30, 45), (30, 50), (30, 60), (22, 45), (20, 40),
+                      (20, 41)):
         variants.append((f"size={size} cap={cap}",
                          {"size": size, "max_exposure_pct": cap}))
     for ins, urg in ((276, 283), (272, 276), (264, 272)):

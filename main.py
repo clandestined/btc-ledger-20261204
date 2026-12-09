@@ -18,7 +18,8 @@
 # How it decides (full write-up in STRATEGY.md):
 #   * Per asset it keeps closes indexed by step (derived from the candle
 #     timestamp, so a wholly missing step cannot shift the count), a slow
-#     SMA of the close, and the position's peak close since entry. No
+#     SMA of the close, and the position's peak since entry (initialised
+#     to the fill open, then tracked on closes). No
 #     lookahead, no randomness, no wall time, no network, no environment
 #     reads. Balances are exact integers in pBTC, mirroring the grader's
 #     ledger.
@@ -28,7 +29,11 @@
 #     pending every other line holds. That keeps the ledger mirror exact:
 #     no decision is ever sized off balances that a not-yet-seen fill has
 #     already changed. A pending order whose due step passes with no candle
-#     for its asset is expired as rejected at the next timestamp.
+#     for its asset is expired as rejected. Lines arrive ETH, SOL, RAY
+#     each step (RULES.txt), so if a later asset's line arrives at the due
+#     step, the pending asset's candle is known missing and the order is
+#     expired in that same step, freeing the remaining lines to act;
+#     otherwise it expires at the next timestamp.
 #   * BUY when the close exceeds the slow SMA by THETA for CONFIRM steps
 #     running, the close is above the close 48 steps ago (the move is still
 #     going up, not the tail of a finished rally), and the close is MU above
@@ -38,15 +43,20 @@
 #     so three 30% positions are one ~90% bet, and a single gap candle
 #     would take ~36% of equity. The cap is the pre-committed limit on
 #     that damage; no exit rule can undo a gap that has already printed.
-#     SIZE=22 with a 45% cap (two legal positions, ~45% worst-case
-#     exposure) was chosen over 30/60 and 30/45 on the calibration set in
-#     validate.py under an explicit objective (see STRATEGY.md): a 45%
-#     cap at size 30 silently becomes a single-asset bot, because the
-#     second entry's room (15%) is below the legal 20% minimum order.
+#     SIZE=20 with a 41% cap (two legal positions, ~41% worst-case
+#     exposure) maximises the stated prior-weighted objective on the
+#     calibration set in validate.py (see STRATEGY.md): the extra 1% of
+#     cap over 40 is the slack that keeps the second entry's room at or
+#     above the legal 20% minimum after fees and price drift, and it
+#     beats size 22 / cap 45 on prior-weighted and equal-weight mean at
+#     a small practice-score cost.
 #   * SELL 100% when the close falls back to the slow SMA (regime break) or
-#     TRAIL below the position's peak close (trailing stop). Once per
-#     position, at TP above the entry price, it banks part of the position
-#     (a TP_PCT sell) and lets the runner ride. The take-profit is marked
+#     TRAIL below the position's peak (trailing stop). Once per position,
+#     at TP above the entry price, it banks most of the position: the
+#     TP_PCT sell is 20% of total equity (the protocol's pct is always of
+#     equity, never of the position), which against a 20% position that
+#     has risen 5% is roughly 96% of that position, leaving a small
+#     runner. The take-profit is marked
 #     done only when its sell actually fills: marking it at decision time
 #     loses the exit forever if the sell is rejected for a missing candle.
 #   * INSURANCE: the bar for a prize is at least one filled trade of the
@@ -60,7 +70,8 @@
 #     line has not arrived yet always looks strongest, so the "winner"
 #     rotates away from every line that could act on it.) If the planned
 #     asset has no candle that step, or the order is rejected for a missing
-#     next candle, it replans from the next completed snapshot and retries;
+#     next candle, it replans from the next completed snapshot and retries
+#     (same-step, when a later asset's line proves the candle missing);
 #     from step INSURE_URGENT it buys the first asset line it sees. The
 #     window opens at step 272 (planned winner) and turns urgent at 276,
 #     giving 15 attempt steps instead of 11, so several consecutive
@@ -117,9 +128,10 @@ PARAMS = {
     "trail": 0.025,     # trailing stop: sell if close falls this far under peak
     "exit_confirm": 1,  # exit signals must hold for this many steps running
     "tp": 0.05,         # take-profit: 0 disables; else sell TP_PCT at this gain
-    "tp_pct": 20,       # sell pct for the take-profit
-    "size": 22,         # buy size, percent of total holdings
-    "max_exposure_pct": 45,  # aggregate position value cap, % of equity
+    "tp_pct": 20,       # TP sell pct OF EQUITY (protocol pct), ~96% of a
+                        # 20% position up 5%; legal minimum, cannot be less
+    "size": 20,         # buy size, percent of total holdings
+    "max_exposure_pct": 41,  # aggregate position value cap, % of equity
     "brake": 0.03,      # completed-step equity drawdown that triggers brake
     "brake_confirm": 2,  # ... holding for this many completed steps running
     "cooldown": 24,     # brake length in steps (6h)
@@ -216,7 +228,11 @@ class Bot:
                 self.btc -= pend["amount"]
                 self.qty[asset] = self.qty.get(asset, 0) + q
                 self.position[asset] = {
-                    "peak": self.latest.get(asset, open_),
+                    # Peak starts at the fill open, not the pre-entry
+                    # close: on a gap-down entry the old close sits above
+                    # the fill, and the trailing stop would fire at once
+                    # on a position that has not fallen since entry.
+                    "peak": open_,
                     "entry": open_,
                     "tp_done": False,
                     "insurance": pend["insurance"],
@@ -349,6 +365,23 @@ class Bot:
             # no completed snapshot exists, urgency rule covers the end.
         elif t != self.last_t:
             self._on_new_step(step, t)
+
+        # Same-step expiry: lines arrive ETH, SOL, RAY each step
+        # (RULES.txt), so a later asset's line at the pending order's due
+        # step proves the pending asset's candle is missing and the
+        # grader rejected the order. Expire it now instead of blocking
+        # the rest of the step (an insurance buy decided at step 285
+        # whose asset vanished at 286 used to block SOL/RAY at 286 and
+        # leave no fillable step). Replan insurance from the completed
+        # snapshot so this step can still act; in the urgent phase the
+        # insurance branch buys the first line seen regardless of plan.
+        if (self.pending is not None
+                and t == self.pending["t"] + STEP_MS
+                and UNIVERSE.index(asset)
+                > UNIVERSE.index(self.pending["asset"])):
+            self.pending = None
+            self.insurance_plan = None
+            self._plan_insurance(step, step - 1)
 
         # Settle the pending order if this is its asset at its due step.
         if (self.pending is not None and self.pending["asset"] == asset
