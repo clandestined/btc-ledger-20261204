@@ -54,8 +54,14 @@ difference between a fillable insurance retry and none.
   steps ago. The size is trimmed so **aggregate exposure across all three
   assets never exceeds 41% of equity at entry** (and never below the legal
   20% minimum order): the assets are correlated, so three 30% positions are
-  one ~90% bet. No position is entered before 192 closes of warmup (see
-  below), and no order is sent at step 287 or later (it cannot fill).
+  one ~90% bet. No position is entered before step 191 (48h warmup, see
+  below), and no order is sent at step 287 or later (it cannot fill). The
+  slow SMA tolerates up to 16 missing closes inside its 192-step window:
+  warmup timing and hole tolerance are separate checks, because requiring
+  a full unbroken 192 closes meant one missing candle blinded the bot for
+  up to 192 steps while the hole rolled through the window (dropping one
+  practice candle cut the score to 1.001 with zero normal buys; with the
+  tolerance, dropped-candle practice still scores 1.026 with 4 buys).
 - **SELL 100%** when the close falls back to the slow SMA (regime break) or
   2.5% below the position's peak (trailing stop; the peak starts at the fill
   open, so a gap-down entry cannot trail-stop against the pre-entry close).
@@ -77,7 +83,7 @@ difference between a fillable insurance retry and none.
   the 41% exposure cap committed before the gap, not the brake.
 - **INSURANCE:** a prize needs at least one filled trade of the bot's own;
   forced final liquidation does not count. If no trade has filled by step
-  272, the bot buys 20% of the asset with the strongest 48-step return and
+  276, the bot buys 20% of the asset with the strongest 48-step return and
   holds it to the end (exits skipped for it, the equity brake still
   applies). The winner is chosen from the previous **completed step's
   snapshot** — all three closes aligned to the same step — persisted for the
@@ -88,27 +94,36 @@ difference between a fillable insurance retry and none.
   with zero trades and no prize. If the planned asset has no candle that
   step, or the order is rejected for a missing next candle, the bot replans
   from the next completed snapshot and retries (same-step, when a later
-  asset's line proves the fill candle missing); from step 276 it buys the
-  first asset line it sees. That gives 15 attempt steps (272–286), so
-  several consecutive missing candles or repeated fill-step rejections
-  still leave a fill. **It is not an absolute guarantee:** an order fills
-  only if its asset also prints the next candle, so if no asset prints two
-  consecutive candles inside steps 272–287 (one isolated candle, then
-  blackout), nothing can fill — for this bot or any other. In a window
-  with a rally the insurance never fires.
+  asset's line proves the fill candle missing, and the replan excludes
+  assets whose line already passed that step); from step 283 it buys the
+  first asset line it sees. That gives 11 attempt steps (276–286). The
+  later 276/283 timing beats the earlier 272/276 on calibration (1,100
+  windows: prior-weighted 0.9930 vs 0.9927, equal-weight 0.9798 vs
+  0.9796, zero-fill 0 for both) because a normal breakout entry gets
+  longer to fire first and a falling market is held for fewer steps;
+  280/284 measured a further +0.0002 prior but halves the retry room, so
+  it was rejected on robustness. **It is not an absolute guarantee:** an
+  order fills only if its asset also prints the next candle, so if no
+  asset prints two consecutive candles inside steps 276–287 (one isolated
+  candle, then blackout), nothing can fill — for this bot or any other.
+  In a window with a rally the insurance never fires.
 
 ## Warmup: 192 closes, kept on evidence
 
-Nothing trades before step 192 (48h). A warm-started SMA — averaging the
-closes available from step 96, 128 or 160 — was compared on the calibration
-set in `validate.py` (30 seeds × 10 regimes, at the shipped size/cap) and
-lost everywhere that matters: practice 1.017/1.015/1.017 vs 1.026 for the
-full 192, prior-weighted calibration mean 0.989/0.990/0.992 vs 0.994, and
-even the early-rally regime it was meant to help (0.975/0.982/0.984 vs
-0.989). A
-shorter average is a noisier breakout line; the chop entries it admits cost
-more than the early rallies it catches. The blindness is deliberate and now
-measured, not assumed.
+Nothing trades before step 191 (48h). A warm-started SMA — averaging the
+closes available from step 96, 128, 160 or 176 — was compared on the
+calibration set in `validate.py` (30 seeds × 10 regimes, at the shipped
+size/cap) and lost everywhere that matters: practice
+1.017/1.015/1.017/1.026 vs 1.026 for the full 192, prior-weighted
+calibration mean 0.989/0.990/0.992/0.993 vs 0.994, and even the
+early-rally regime it was meant to help (0.975/0.982/0.984/0.987 vs
+0.990). A shorter average is a noisier breakout line; the chop entries it
+admits cost more than the early rallies it catches. The blindness is
+deliberate and now measured, not assumed. Warmup timing is separate from
+missing-candle tolerance: from step 191 the SMA averages the closes
+present in the last 192 steps provided at least 176 are present, so holes
+in the feed do not extend the blindness (see the dropped-candle checks in
+`validate.py`).
 
 ## Exposure cap: size 20 / cap 41, chosen under a stated objective
 
@@ -133,22 +148,40 @@ alongside so the weighting is not hiding anything.
 Two traps hide in this table. Cap 45 at size 30 is a single-asset bot in
 disguise: the second entry's room (45 − 30 = 15%) is below the legal 20%
 minimum (practice trades drop 8 → 3). Cap 40 at size 20 has the same flaw
-one notch subtler: it scores highest on prior and equal-weight, but leaves
-zero slack, so after buy fees and any rise in the first position the second
-entry's room falls below 20% and is blocked — practice trades drop 8 → 6
+one notch subtler: it scores near-highest on prior and equal-weight, but
+leaves zero slack, so any rise in the first position pushes the second
+entry's room below 20% and blocks it — practice trades drop 8 → 6
 and the share of calibration windows ever holding two positions falls from
 155/300 to 137/300. It fails the objective's two-legal-positions constraint
-in practice, whatever it does on paper. Size 20 / cap 41 is the smallest cap
-with the 1% of slack that keeps the second entry legal (two-position rate
-155/300, same as size 22 / cap 45), and among configs meeting the constraint
-it maximises the objective: prior 0.9935 vs 0.9929 and equal-weight 0.9803
-vs 0.9775 against 22/45, gap-crash mean 0.834 vs 0.806, at a practice cost
-of 0.0015 (1.0259 vs 1.0274, both 8 trades). Neighbouring configs (20/42,
-21/42) measure just below it on prior, so this is a plateau edge, not a
-spike. An earlier revision shipped 22/45 under this same objective without
-searching the size-20 boundary; review caught that it did not maximise its
-own stated objective, and the config was changed rather than the objective
-rewritten to fit it.
+in practice, whatever it does on paper. (The buy fee is not what eats the
+slack: it is taken out of the quantity received, so a 20% buy marks at
+~19.94% of equity and slightly *helps* room; appreciation of the first
+position is what consumes it.) Size 20 / cap 41 is the smallest cap with
+the 1% of slack that keeps the second entry legal (two-position rate
+155/300, same as size 22 / cap 45), and among configs meeting the
+constraint it maximises the objective: prior 0.9938 vs 0.9932 and
+equal-weight 0.9806 vs 0.9778 against 22/45, gap-crash mean 0.834 vs
+0.806, at a practice cost of 0.0015 (1.0259 vs 1.0274, both 8 trades).
+Neighbouring configs (20/42, 21/42) measure just below it on prior, so
+this is a plateau edge, not a spike. An earlier revision shipped 22/45
+under this same objective without searching the size-20 boundary; review
+caught that it did not maximise its own stated objective, and the config
+was changed rather than the objective rewritten to fit it.
+
+The cap also has an explicit upper bound, and it is a risk constraint, not
+a prior maximum: size 20 / cap 61 scores higher on prior (0.9941) because
+it admits a third correlated 20% position, but on 110 gap-crash windows
+its worst-seed drawdown is 24.6% against 16.9% at cap 41 (worst seed score
+0.578 vs 0.701). The objective's 2% gap prior underweights that tail by
+construction, and score multiplies final BTC by (1 − drawdown), so the
+shipped cap is the smallest that keeps two legal positions reliably
+possible; a third position is a tail bet the prior is not trusted to
+price. The take-profit dust (~0.7% of equity residual runner) can likewise
+block a second entry when the other position has appreciated; a full-exit
+TP (sell 21% of equity, closing the position) and cap accounting that
+ignores dust were both evaluated on calibration and rejected — prior
+0.9921 and 0.9933 against 0.9938 shipped, practice 1.011 and 1.019 against
+1.026 — so the dust runner stays.
 
 ## Validation (`validate.py`, shipped in this repo)
 
@@ -168,13 +201,17 @@ counted its brake streak per asset line, and allowed ~90% aggregate
 exposure. The 0.008 of practice score buys those fixes and cuts the
 practice drawdown to about a third.)
 
-**Insurance checks:** uniform −10% window → 1 filled trade, score 0.9954;
-uniform −28.7% → 1 trade, 0.9907; flat → 1 trade, 0.9976; planned asset
-missing for three steps or for the whole window, fill steps holed three
-times in the urgent phase, no lines until step 276 then blackout from 278
-→ replans/retries and still fills. The two no-consecutive-candle patterns
-(one isolated candle then blackout; every odd step missing) fill nothing,
-as they would for any bot — that is the stated limit, tested as such.
+**Insurance checks:** uniform −10% window → 1 filled trade, score 0.9960;
+uniform −28.7% → 1 trade, 0.9925; flat → 1 trade, 0.9976; planned asset
+missing for three steps or for the whole window, urgent fill step holed,
+no lines until urgent step 283 then blackout from 285 → replans/retries
+and still fills. The two no-consecutive-candle patterns (one isolated
+candle then blackout; every odd step missing) fill nothing, as they would
+for any bot — that is the stated limit, tested as such.
+**Dropped-candle checks:** practice with a whole step dropped at 50, 150
+or 200, three whole steps dropped, or single ETH/SOL lines dropped still
+scores 1.0259 with 4 buys and 8 trades (the pre-fix SMA scored 1.001 with
+zero normal buys after one dropped candle).
 **Take-profit check:** TP sell rejected for a missing candle retries and
 fills (2 trades, 1 rejected, tp_done set only after the fill).
 **Stale-pending check:** insurance buy decided at step 285, its asset
@@ -189,16 +226,16 @@ worst seed, mean drawdown):
 
 | regime | mean | worst | DD |
 |---|---|---|---|
-| chop | 0.992 | 0.973 | 0.7% |
+| chop | 0.991 | 0.973 | 0.7% |
 | flat | 0.998 | 0.997 | 0.1% |
 | up | 0.994 | 0.966 | 1.0% |
-| down | 0.989 | 0.966 | 0.6% |
+| down | 0.990 | 0.966 | 0.6% |
 | rally late | 1.016 | 1.003 | 0.5% |
 | rally then crash | 0.991 | 0.971 | 0.5% |
 | crash then rally | 1.001 | 0.972 | 0.7% |
 | early rally | 0.989 | 0.968 | 0.8% |
 | gap crash (−40% one candle) | 0.828 | 0.704 | 10.0% |
-| missing candles | 0.995 | 0.984 | 0.3% |
+| missing candles | 0.994 | 0.977 | 0.4% |
 
 Zero-fill windows in holdout: **0 of 300**; overall holdout mean 0.9792.
 The gap-crash regime is the honest tail: with up to 41% exposure

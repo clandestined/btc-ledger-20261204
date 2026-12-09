@@ -17,7 +17,9 @@ chosen under a stated objective in STRATEGY.md). It never buys a dip, keeps
 at most one order unresolved so its ledger mirror stays exact, and secures
 itself at least one filled trade (the prize bar) even in a falling window —
 with one stated limit: some asset must print two consecutive candles in the
-final steps for any order to fill. See [STRATEGY.md](STRATEGY.md) for the
+final steps for any order to fill. Missing candles do not blind it: the
+slow average tolerates holes in its window instead of requiring an
+unbroken 192 closes. See [STRATEGY.md](STRATEGY.md) for the
 full write-up and [validate.py](validate.py) for the deterministic
 validation harness.
 

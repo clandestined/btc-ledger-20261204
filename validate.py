@@ -22,6 +22,14 @@ grader's ledger, plus hard checks for the failure modes that matter:
     (insurance buy at step 285, asset missing at 286, fill via SOL);
   * peak init: a position's peak starts at the fill open, not the
     pre-entry close, so a gap-down entry does not instantly trail-stop;
+  * dropped candles: one missing candle (whole step or single asset)
+    must not blind the slow SMA for the 192 steps the hole rolls
+    through its window (warmup timing and hole tolerance are separate
+    checks); practice with dropped candles still buys normally;
+  * insurance replan: a same-step replan must not re-pick an asset
+    whose line already passed this step (min_index);
+  * defensive guards: unknown asset and non-positive open/close hold
+    instead of raising; exit streaks reset when a position closes;
   * determinism: two runs over the same window, byte-identical decisions;
   * gap: a -40% one-candle gap after a rally (drawdown is bounded by the
     exposure cap, not by the brake, which can only react afterwards).
@@ -340,7 +348,7 @@ def print_rows(title, rows):
 
 
 # ---------------------------------------------------------------- checks
-def checks():
+def checks(kit_dir=None):
     ok = True
     for name, steps in [("uniform -10%", uniform(-0.10)),
                         ("uniform -28.7%", uniform(-0.287)),
@@ -353,20 +361,20 @@ def checks():
               f"score={r['score']:.4f} {'OK' if good else 'FAIL'}")
 
     # Planned insurance asset missing on its planned step and the next:
-    # winner in this uniform fall is SOL; drop SOL lines at steps
-    # 272-274, the bot must replan/retry and still fill.
+    # winner in this uniform fall is RAY; drop RAY lines at steps
+    # 276-278, the bot must replan/retry and still fill.
     steps = uniform(-0.10)
     steps = [[cd for cd in step
-              if not (cd["asset"] == "SOL" and 272 <= k <= 274)]
+              if not (cd["asset"] == "RAY" and 276 <= k <= 278)]
              for k, step in enumerate(steps)]
     r, _, _ = run_bot(steps)
     good = r["trades"] >= 1
     ok &= good
-    print(f"insurance SOL missing 272-274: trades={r['trades']} "
+    print(f"insurance RAY missing 276-278: trades={r['trades']} "
           f"score={r['score']:.4f} {'OK' if good else 'FAIL'}")
 
     # End-of-window missing patterns (steps 276-287). Insurance opens at
-    # 272 (planned winner) and turns urgent at 276 (first line seen), so
+    # 276 (planned winner) and turns urgent at 283 (first line seen), so
     # these patterns must still fill; the two documented limits must not
     # (no asset prints two consecutive candles, so nothing can fill).
     def drop_pattern(drop):
@@ -375,27 +383,32 @@ def checks():
                 for k, step in enumerate(steps)]
 
     patterns = [
-        ("winner SOL missing 272-287",
-         {(k, "SOL") for k in range(272, 288)}, True),
-        ("ETH+SOL missing 272-287, RAY present",
-         {(k, a) for k in range(272, 288) for a in ("ETH", "SOL")}, True),
-        # No lines at all until 276, fill at 277, then total blackout:
-        # the urgent buy on the first line seen still lands.
-        ("all missing 272-275 and 278-287",
-         {(k, a) for k in list(range(272, 276)) + list(range(278, 288))
+        ("winner RAY missing 276-287",
+         {(k, "RAY") for k in range(276, 288)}, True),
+        ("ETH+SOL missing 276-287, RAY present",
+         {(k, a) for k in range(276, 288) for a in ("ETH", "SOL")}, True),
+        # No lines at all until urgent step 283, fill at 284, then
+        # total blackout: the urgent buy on the first line seen lands.
+        ("all missing 276-282 and 285-287",
+         {(k, a) for k in list(range(276, 283)) + list(range(285, 288))
           for a in UNIVERSE}, True),
-        # No lines until urgent phase, then fill steps holed three times:
-        # buys at 276/278/280 rejected, buy at 282 fills at 283.
-        ("all missing 272-275 and 277/279/281 (urgent retries)",
-         {(k, a) for k in list(range(272, 276)) + [277, 279, 281]
+        # No lines until urgent phase, first fill step holed: buy at
+        # 283 rejected (284 missing), buy at 285 fills at 286.
+        ("all missing 276-282 and 284 (urgent retry)",
+         {(k, a) for k in list(range(276, 283)) + [284]
           for a in UNIVERSE}, True),
+        # Planned-phase retries: winner RAY missing, then fill steps
+        # holed; replans must still land a fill before the end.
+        ("RAY missing 276-287 and all missing 280/282",
+         {(k, "RAY") for k in range(276, 288)}
+         | {(k, a) for k in (280, 282) for a in UNIVERSE}, True),
         # Documented limits: no asset prints two consecutive candles in
         # the insurance window, so no order can fill for any bot.
-        ("LIMIT all missing 272-276 and 278-287 (one isolated candle)",
-         {(k, a) for k in list(range(272, 277)) + list(range(278, 288))
+        ("LIMIT all missing 276-283 and 285-287 (one isolated candle)",
+         {(k, a) for k in list(range(276, 284)) + list(range(285, 288))
           for a in UNIVERSE}, False),
-        ("LIMIT all missing every odd step 273-287",
-         {(k, a) for k in range(273, 288, 2) for a in UNIVERSE}, False),
+        ("LIMIT all missing every odd step 277-287",
+         {(k, a) for k in range(277, 288, 2) for a in UNIVERSE}, False),
     ]
     for name, drop, should_fill in patterns:
         r, _, _ = run_bot(drop_pattern(drop))
@@ -428,7 +441,7 @@ def checks():
           f"{'OK' if good else 'FAIL'}")
 
     # Stale-pending same-step expiry regression: no lines at all in
-    # steps 272-284, so the urgent insurance buy lands on the first line
+    # steps 276-284, so the urgent insurance buy lands on the first line
     # seen at step 285 (ETH). ETH is then missing at the due step 286
     # while SOL/RAY print at 286-287. The SOL line at 286 proves ETH's
     # candle missing (ETH, SOL, RAY order), so the dead order must
@@ -436,7 +449,7 @@ def checks():
     # the fix the stale order blocked SOL/RAY at 286, expired only at
     # the 287 transition, and the window ended with zero trades.
     steps = uniform(-0.10)
-    drop = {(k, a) for k in range(272, 285) for a in UNIVERSE}
+    drop = {(k, a) for k in range(276, 285) for a in UNIVERSE}
     drop.add((286, "ETH"))
     steps = [[cd for cd in step if (k, cd["asset"]) not in drop]
              for k, step in enumerate(steps)]
@@ -492,17 +505,17 @@ def checks():
     print(f"brake streak per completed step: one_step_no_trigger={one_step} "
           f"two_steps_trigger={two_steps} {'OK' if good else 'FAIL'}")
 
-    # Pending order expiry: insurance buy decided step 272, asset missing
-    # at the due step 273; the order must expire as rejected, not stay
+    # Pending order expiry: insurance buy decided step 276, asset missing
+    # at the due step 277; the order must expire as rejected, not stay
     # reserved, and insurance must replan/retry and still fill.
     steps = uniform(-0.10)
     steps = [[cd for cd in step
-              if not (cd["asset"] == "SOL" and k == 273)]
+              if not (cd["asset"] == "RAY" and k == 277)]
              for k, step in enumerate(steps)]
     r, _, _ = run_bot(steps)
     good = r["trades"] >= 1 and r["rejected"] >= 1
     ok &= good
-    print(f"pending expiry + insurance retry (SOL missing 273): "
+    print(f"pending expiry + insurance retry (RAY missing 277): "
           f"trades={r['trades']} rejected={r['rejected']} "
           f"{'OK' if good else 'FAIL'}")
 
@@ -522,8 +535,90 @@ def checks():
     print(f"final-window step index: first={s0} after_gap={s_gap} "
           f"trades={r['trades']} {'OK' if good else 'FAIL'}")
 
+    # Dropped-candle SMA regression: one missing candle must not blind
+    # the bot. Synthetic ETH rally (flat, then +0.4%/step from 200)
+    # with a whole step dropped before/inside the rally, and practice
+    # (when --kit given) with whole steps / single lines dropped: the
+    # old full-unbroken-192 check scored ~1.001 on practice with zero
+    # normal buys after one dropped candle at step 150.
+    closes = {"ETH": [1.0] * 200
+              + [1.004 ** (k - 199) for k in range(200, 288)],
+              "SOL": [1.0] * 288, "RAY": [1.0] * 288}
+    for drop_step in (100, 150, 210):
+        steps = _steps_from_closes(closes)
+        steps = [[] if k == drop_step else step
+                 for k, step in enumerate(steps)]
+        r, decisions, _ = run_bot(steps)
+        buys = sum(1 for d in decisions if '"buy"' in d)
+        good = buys >= 1 and r["trades"] >= 2
+        ok &= good
+        print(f"dropped whole step {drop_step} synthetic rally: "
+              f"buys={buys} trades={r['trades']} score={r['score']:.4f} "
+              f"{'OK' if good else 'FAIL'}")
+    if kit_dir:
+        practice = load_practice(kit_dir)
+        for name, drop in [("whole step 50", {(50, a) for a in UNIVERSE}),
+                           ("whole step 150", {(150, a) for a in UNIVERSE}),
+                           ("whole step 200", {(200, a) for a in UNIVERSE}),
+                           ("whole steps 100/150/200",
+                            {(k, a) for k in (100, 150, 200)
+                             for a in UNIVERSE}),
+                           ("ETH line 150", {(150, "ETH")}),
+                           ("SOL line 200", {(200, "SOL")})]:
+            steps = [[cd for cd in step if (k, cd["asset"]) not in drop]
+                     for k, step in enumerate(practice)]
+            r, decisions, _ = run_bot(steps)
+            buys = sum(1 for d in decisions if '"buy"' in d)
+            good = buys >= 3 and r["score"] > 1.01
+            ok &= good
+            print(f"dropped practice {name}: buys={buys} "
+                  f"trades={r['trades']} score={r['score']:.4f} "
+                  f"dd={r['dd']:.2%} {'OK' if good else 'FAIL'}")
+
+    # Insurance replan min_index: ETH strongest in the snapshot, but on
+    # a same-step replan triggered by SOL's line (index 1) ETH's line
+    # has already passed, so the plan must be SOL, not ETH.
+    bot = botmod.Bot()
+    for a, roc in (("ETH", 2.0), ("SOL", 1.5), ("RAY", 1.1)):
+        bot.closes[a] = {227: PBTC, 275: int(roc * PBTC)}
+        bot.latest[a] = int(roc * PBTC)
+        bot.latest_step[a] = 275
+    bot._plan_insurance(276, 275, min_index=1)
+    good = bot.insurance_plan == ("SOL", 276)
+    ok &= good
+    print(f"insurance replan min_index skips passed ETH: "
+          f"plan={bot.insurance_plan} {'OK' if good else 'FAIL'}")
+
+    # Defensive guards: unknown asset holds (even with a pending order
+    # due), non-positive open rejects instead of dividing by it,
+    # non-positive close holds, exit streaks reset on position close.
+    bot = botmod.Bot()
+    bot.pending = {"asset": "ETH", "side": "buy", "t": BASE_T, "step": 0,
+                   "amount": PBTC // 5, "insurance": False, "tp": False}
+    d = bot.decide("DOGE", BASE_T + STEP_MS, PBTC, PBTC, PBTC, PBTC)
+    good = d == {"action": "hold"} and bot.pending is not None
+    d = bot.decide("ETH", BASE_T + STEP_MS, 0, PBTC, PBTC, PBTC)
+    good = good and d == {"action": "hold"} and bot.pending is None \
+        and bot.filled_trades == 0
+    d = bot.decide("ETH", BASE_T + 2 * STEP_MS, PBTC, PBTC, PBTC, 0)
+    good = good and d == {"action": "hold"}
+    bot.qty["ETH"] = PBTC
+    bot.latest["ETH"] = PBTC // 2
+    bot.position["ETH"] = {"peak": PBTC, "entry": PBTC, "tp_done": True,
+                           "insurance": False}
+    bot.below_streak["ETH"] = 5
+    bot.trail_streak["ETH"] = 5
+    bot.pending = {"asset": "ETH", "side": "sell", "t": BASE_T, "step": 0,
+                   "amount": PBTC, "insurance": False, "tp": False}
+    bot._apply_pending_fill(PBTC // 2)
+    good = good and "ETH" not in bot.position \
+        and bot.below_streak["ETH"] == 0 and bot.trail_streak["ETH"] == 0
+    ok &= good
+    print(f"defensive guards (unknown asset / open<=0 / close<=0 / "
+          f"streak cleanup): {'OK' if good else 'FAIL'}")
+
     # Gap crash exposure bound, size/cap configs for the record.
-    for size, cap in ((30, 60), (30, 45), (22, 45), (20, 41)):
+    for size, cap in ((30, 60), (22, 45), (20, 41), (20, 61)):
         rows = [run_bot(synth(20000 + 1000 * s, "gap_crash"),
                         {"size": size, "max_exposure_pct": cap})[0]
                 for s in range(10)]
@@ -548,17 +643,18 @@ REGIME_WEIGHTS["missing"] = 0.05
 def calibration(kit_dir=None):
     practice = load_practice(kit_dir) if kit_dir else None
     variants = []
-    for min_sma in (96, 128, 160, 192):
+    for min_sma in (96, 128, 160, 176, 192):
         variants.append((f"min_sma={min_sma} size=20 cap=41",
                          {"min_sma": min_sma}))
     # Exposure-cap decision set (defaults are size=20 cap=41).
     for size, cap in ((30, 45), (30, 50), (30, 60), (22, 45), (20, 40),
-                      (20, 41)):
+                      (20, 41), (20, 61)):
         variants.append((f"size={size} cap={cap}",
                          {"size": size, "max_exposure_pct": cap}))
-    for ins, urg in ((276, 283), (272, 276), (264, 272)):
+    for ins, urg in ((272, 276), (276, 283), (280, 284), (264, 272)):
         variants.append((f"insure={ins} urgent={urg}",
                          {"insure_step": ins, "insure_urgent": urg}))
+    variants.append(("tp_pct=21 full-exit TP", {"tp_pct": 21}))
     for name, params in variants:
         rows = evaluate(params, seed_base=20000, seeds_per_regime=30)
         prior = sum(REGIME_WEIGHTS[r] * rows[r]["mean"] for r in REGIMES)
@@ -600,7 +696,7 @@ if __name__ == "__main__":
         kit = args[args.index("--kit") + 1]
     mode = args[0] if args and not args[0].startswith("--") else "all"
     if mode in ("checks", "all"):
-        if not checks():
+        if not checks(kit):
             sys.exit(1)
     if mode in ("calibration", "all"):
         calibration(kit)

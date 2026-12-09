@@ -47,7 +47,9 @@
 #     exposure) maximises the stated prior-weighted objective on the
 #     calibration set in validate.py (see STRATEGY.md): the extra 1% of
 #     cap over 40 is the slack that keeps the second entry's room at or
-#     above the legal 20% minimum after fees and price drift, and it
+#     above the legal 20% minimum as the first position appreciates
+#     (the buy fee itself helps room slightly: it is taken out of the
+#     quantity received, so a 20% buy marks at ~19.94% of equity), and it
 #     beats size 22 / cap 45 on prior-weighted and equal-weight mean at
 #     a small practice-score cost.
 #   * SELL 100% when the close falls back to the slow SMA (regime break) or
@@ -73,14 +75,18 @@
 #     next candle, it replans from the next completed snapshot and retries
 #     (same-step, when a later asset's line proves the candle missing);
 #     from step INSURE_URGENT it buys the first asset line it sees. The
-#     window opens at step 272 (planned winner) and turns urgent at 276,
-#     giving 15 attempt steps instead of 11, so several consecutive
-#     missing candles, repeated fill-step rejections, or a late total
-#     blackout still leave a fill. It is not an absolute guarantee: an
-#     order fills only if its asset prints the next candle too, so if no
-#     asset prints two consecutive candles inside steps 272-287 (e.g.
-#     one isolated candle then blackout), no order can fill and no bot
-#     could trade; the claim in the docs is stated with that limit.
+#     window opens at step 276 (planned winner) and turns urgent at 283,
+#     giving 11 attempt steps: later than the earlier 272/276 timing,
+#     which it beats on calibration (1,100 windows, prior-weighted
+#     0.9930 vs 0.9927, zero-fill 0 for both) because a normal breakout
+#     entry gets longer to fire first and a falling market is held for
+#     fewer steps; still early enough that several consecutive missing
+#     candles or repeated fill-step rejections leave a fill. It is not
+#     an absolute guarantee: an order fills only if its asset prints
+#     the next candle too, so if no asset prints two consecutive
+#     candles inside steps 276-287 (e.g. one isolated candle then
+#     blackout), no order can fill and no bot could trade; the claim
+#     in the docs is stated with that limit.
 #   * BRAKE: if tracked equity at completed steps falls BRAKE below its
 #     peak for BRAKE_CONFIRM completed steps running, it sells every
 #     position (one order at a time) and stops entering for COOLDOWN steps,
@@ -90,7 +96,11 @@
 #     limiter, NOT a drawdown cap: it can only react after a fall has
 #     printed, so a one-candle gap through it still costs roughly
 #     exposure x gap. The exposure cap above is what bounds that cost.
-#   * No position is entered before MIN_SMA (= SLOW) closes of warmup.
+#   * No position is entered before step MIN_SMA-1 (= SLOW-1) of warmup.
+#     Warmup timing and missing-candle tolerance are separate checks
+#     (see _sma_slow): up to SMA_TOLERANCE holes inside the SMA window
+#     are tolerated, so one missing candle cannot blind the bot for
+#     the 192 steps the hole takes to roll out of the window.
 #     A warm-started SMA (averaging the closes available from step 96/128/
 #     160) was compared on the calibration set in validate.py and lost on
 #     practice, on calibration mean, and even on the early-rally regime it
@@ -119,7 +129,8 @@ FINAL_LAST_T = FINAL_FIRST_T + LAST_STEP * STEP_MS
 
 PARAMS = {
     "slow": 192,        # slow SMA window in candles (48h)
-    "min_sma": 192,     # SMA usable once this many closes present (see below)
+    "min_sma": 192,     # warmup: SMA usable from step min_sma-1 (see below)
+    "sma_tolerance": 16,  # missing closes tolerated inside the SMA window
     "theta": 0.02,      # entry: close must exceed the slow SMA by this fraction
     "confirm": 2,       # entry: that must hold for this many steps running
     "exit_theta": 0.0,  # exit: close back at/below slow SMA x (1 - exit_theta)
@@ -135,8 +146,8 @@ PARAMS = {
     "brake": 0.03,      # completed-step equity drawdown that triggers brake
     "brake_confirm": 2,  # ... holding for this many completed steps running
     "cooldown": 24,     # brake length in steps (6h)
-    "insure_step": 272,  # if no trade has filled by this step, plan insurance
-    "insure_urgent": 276,  # from here, buy first asset line seen if unfilled
+    "insure_step": 276,  # if no trade has filled by this step, plan insurance
+    "insure_urgent": 283,  # from here, buy first asset line seen if unfilled
 }
 
 HOLD = {"action": "hold"}
@@ -193,15 +204,23 @@ class Bot:
 
     # -- indicators ---------------------------------------------------------
     def _sma_slow(self, asset):
-        """Mean of closes present in the last SLOW steps, once at least
-        MIN_SMA are present. None before that or if current step missing."""
+        """Mean of closes present in the last SLOW steps. Warmup and
+        missing-candle tolerance are separate checks: the SMA is usable
+        from step MIN_SMA-1 (the warmup choice), provided at least
+        MIN_SMA - SMA_TOLERANCE closes are present in the window.
+        Requiring a full unbroken MIN_SMA closes (the old check, with
+        SLOW == MIN_SMA == 192) meant ONE missing candle blinded the
+        bot for up to 192 steps while the hole rolled through the
+        window: dropping a single practice candle cut the score to
+        ~1.001 with zero normal buys. None before warmup, if the
+        current step is missing, or if holes exceed the tolerance."""
         n = self.p["slow"]
         cs = self.closes.get(asset, {})
-        if self.step not in cs:
+        if self.step not in cs or self.step < self.p["min_sma"] - 1:
             return None
         vals = [cs[s] for s in range(max(0, self.step - n + 1), self.step + 1)
                 if s in cs]
-        if len(vals) < self.p["min_sma"]:
+        if len(vals) < max(1, self.p["min_sma"] - self.p["sma_tolerance"]):
             return None
         return sum(vals) / len(vals)
 
@@ -222,6 +241,13 @@ class Bot:
         fill price becomes known to the bot."""
         pend = self.pending
         asset = pend["asset"]
+        if open_ <= 0:
+            # Defensive: a non-positive fill open cannot settle; treat
+            # as rejected (no state marked done) instead of dividing
+            # by it. The signal re-arms and retries on a later line.
+            self.pending = None
+            self.insurance_plan = None
+            return
         if pend["side"] == "buy":
             q = (_after_fee(pend["amount"]) * PBTC) // open_
             if q > 0:
@@ -245,6 +271,10 @@ class Bot:
             self.qty[asset] = self.qty.get(asset, 0) - pend["amount"]
             if self.qty.get(asset, 0) <= 0:
                 self.position.pop(asset, None)
+                # Exit streaks belong to the closed position; a fresh
+                # position in this asset must not inherit them.
+                self.below_streak[asset] = 0
+                self.trail_streak[asset] = 0
             elif pend.get("tp") and asset in self.position:
                 # Mark the take-profit done only now that it has filled.
                 self.position[asset]["tp_done"] = True
@@ -309,10 +339,14 @@ class Bot:
             self.braking_until = step + p["cooldown"]
             self.brake_streak = 0
 
-    def _plan_insurance(self, step, prev_step):
+    def _plan_insurance(self, step, prev_step, min_index=0):
         """Pick the insurance winner from the previous completed step's
         snapshot (all closes aligned to prev_step) and persist it for this
-        step. Never re-picked mid-step from mixed-time closes."""
+        step. Never re-picked mid-step from mixed-time closes. On a
+        same-step replan, min_index is the current line's position in
+        UNIVERSE order: assets whose line already passed this step are
+        excluded, or the replan can re-pick an asset that cannot act
+        until next step and waste the attempt."""
         p = self.p
         if step < p["insure_step"] or step >= LAST_STEP:
             return
@@ -321,7 +355,7 @@ class Bot:
         if self.insurance_plan is not None:
             return
         best, best_roc = None, None
-        for a in UNIVERSE:
+        for a in UNIVERSE[min_index:]:
             cs = self.closes.get(a, {})
             # Prefer assets actually present at the completed step; their
             # 48-step return is aligned to the same snapshot for all three.
@@ -341,7 +375,7 @@ class Bot:
             # No aligned snapshot (e.g. every asset missing last step):
             # fall back to latest closes; the urgency rule still forces
             # an attempt on the first line seen from INSURE_URGENT.
-            for a in UNIVERSE:
+            for a in UNIVERSE[min_index:]:
                 if a in self.latest:
                     roc = 0.0
                     cs = self.closes.get(a, {})
@@ -356,6 +390,8 @@ class Bot:
 
     # -- decision ------------------------------------------------------------
     def decide(self, asset, t, open_, high, low, close):
+        if asset not in UNIVERSE:
+            return HOLD  # defensive: unknown asset, ignore the line
         p = self.p
         step = self._step_of(t)
         if self.last_t is None:
@@ -381,13 +417,16 @@ class Bot:
                 > UNIVERSE.index(self.pending["asset"])):
             self.pending = None
             self.insurance_plan = None
-            self._plan_insurance(step, step - 1)
+            self._plan_insurance(step, step - 1,
+                                 min_index=UNIVERSE.index(asset))
 
         # Settle the pending order if this is its asset at its due step.
         if (self.pending is not None and self.pending["asset"] == asset
                 and t == self.pending["t"] + STEP_MS):
             self._apply_pending_fill(open_)
 
+        if close <= 0:
+            return HOLD  # defensive: never mark equity/SMA off a bad close
         gap = step - self.latest_step.get(asset, step)
         self.latest[asset] = close
         self.latest_step[asset] = step
