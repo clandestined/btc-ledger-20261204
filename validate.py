@@ -1,0 +1,485 @@
+"""Deterministic validation harness for the BTC Ledger bot (not run by the
+entry; main.py never imports this).
+
+Why it exists: the original validation was one real practice window plus
+3-5 synthetic seeds per regime, which cannot distinguish a robust bot from
+a lucky one. This harness runs many seeded synthetic windows across
+regimes (chop, up, down, flat, rally-then-crash, crash-then-rally, early
+rally, gap crash, missing candles) through an exact-integer port of the
+grader's ledger, plus hard checks for the failure modes that matter:
+
+  * insurance: uniform -10% / -28.7% / flat windows must still produce at
+    least one filled own trade (the prize bar), including when the planned
+    insurance asset's candle goes missing and the order must retry;
+  * determinism: two runs over the same window, byte-identical decisions;
+  * gap: a -40% one-candle gap after a rally (drawdown is bounded by the
+    exposure cap, not by the brake, which can only react afterwards).
+
+Seed discipline: calibration seeds (20000s) are for choosing between
+parameter variants; holdout seeds (90000s) are reported only, never tuned
+on. Practice-window replay needs the kit dataset: pass --kit <kit-dir>.
+
+Usage:
+  python3 validate.py checks
+  python3 validate.py calibration [--kit <kit-dir>]
+  python3 validate.py holdout [--kit <kit-dir>]
+  python3 validate.py all --kit <kit-dir>
+"""
+import gzip
+import hashlib
+import json
+import random
+import statistics
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+import main as botmod  # noqa: E402
+
+UNIVERSE = ["ETH", "SOL", "RAY"]
+PBTC = 10 ** 12
+STEP_MS = 15 * 60_000
+BASE_T = 1796084100000  # practice first close; synthetic windows reuse it
+VOLS = {"ETH": 0.0031, "SOL": 0.0037, "RAY": 0.0046}  # practice-measured
+SCALE = {"ETH": 0.028, "SOL": 0.0012, "RAY": 0.000023}
+
+
+# ---------------------------------------------------------------- engine
+def _value(qty, price):
+    return (qty * price) // PBTC
+
+
+def _after_fee(x):
+    return (x * 9970) // 10000
+
+
+class Engine:
+    """Exact-integer port of the grader ledger (RULES.txt): orders fill at
+    the next step's opens before that step's first line, in decision
+    order; missing next candle or last-step order is rejected; final
+    liquidation at latest closes is not a trade."""
+
+    def __init__(self, steps):
+        self.steps = steps
+        self.btc = PBTC
+        self.qty = {a: 0 for a in UNIVERSE}
+        self.latest = {}
+        self.curve = [PBTC]
+        self.trades = 0
+        self.rejected = 0
+        self.pending = []
+
+    def equity(self):
+        return self.btc + sum(_value(q, self.latest[a])
+                               for a, q in self.qty.items() if q > 0)
+
+    def run(self, decide):
+        last = len(self.steps) - 1
+        for k, step in enumerate(self.steps):
+            self._fill(step)
+            for cd in step:
+                self.latest[cd["asset"]] = cd["c"]
+                self._decide(k, cd, decide(cd), k == last)
+            self.curve.append(self.equity())
+        self.rejected += len(self.pending)
+        self.pending = []
+        for a in UNIVERSE:
+            if self.qty[a]:
+                self.btc += _after_fee(_value(self.qty[a], self.latest[a]))
+                self.qty[a] = 0
+        self.curve.append(self.btc)
+        return self
+
+    def _decide(self, k, cd, d, is_last):
+        if not isinstance(d, dict) or d.get("action") == "hold":
+            return
+        pct = d.get("pct")
+        if d.get("action") not in ("buy", "sell") or not isinstance(pct, int) \
+                or pct < 20 or pct > 100 or is_last:
+            self.rejected += 1
+            return
+        want = (self.equity() * pct) // 100
+        if d["action"] == "buy":
+            waiting = sum(p["amount"] for p in self.pending
+                          if p["side"] == "buy")
+            if want > self.btc - waiting:
+                self.rejected += 1
+                return
+            self.pending.append({"asset": cd["asset"], "side": "buy",
+                                 "amount": want})
+            return
+        selling = sum(p["amount"] for p in self.pending
+                      if p["side"] == "sell" and p["asset"] == cd["asset"])
+        left = self.qty[cd["asset"]] - selling
+        q = (want * PBTC) // cd["c"] if cd["c"] > 0 else 0
+        if left <= 0 or q == 0:
+            self.rejected += 1
+            return
+        self.pending.append({"asset": cd["asset"], "side": "sell",
+                             "amount": min(q, left)})
+
+    def _fill(self, step):
+        opens = {cd["asset"]: cd["o"] for cd in step}
+        for p in self.pending:
+            open_ = opens.get(p["asset"])
+            if open_ is None:
+                self.rejected += 1
+                continue
+            if p["side"] == "buy":
+                q = (_after_fee(p["amount"]) * PBTC) // open_
+                if q == 0:
+                    self.rejected += 1
+                    continue
+                self.btc -= p["amount"]
+                self.qty[p["asset"]] += q
+            else:
+                self.btc += _after_fee(_value(p["amount"], open_))
+                self.qty[p["asset"]] -= p["amount"]
+            self.trades += 1
+        self.pending = []
+
+    def score(self):
+        peak, num, den = self.curve[0], 1, 1
+        for e in self.curve:
+            peak = max(peak, e)
+            if e * den < num * peak:
+                num, den = e, peak
+        final = self.curve[-1]
+        return {
+            "final": final / PBTC,
+            "score": (final * num // den) / PBTC,
+            "dd": 1.0 - num / den,
+            "trades": self.trades,
+            "rejected": self.rejected,
+        }
+
+
+def run_bot(steps, params=None):
+    bot = botmod.Bot(params)
+    decisions = []
+
+    def decide(cd):
+        d = bot.decide(cd["asset"], cd["t"], cd["o"], cd["h"], cd["l"], cd["c"])
+        decisions.append(json.dumps(d, separators=(",", ":")))
+        return d
+
+    eng = Engine(steps).run(decide)
+    return eng.score(), decisions, eng
+
+
+# ---------------------------------------------------------------- windows
+def _steps_from_closes(closes, opens=None, drop=None):
+    """closes: asset -> list of 288 ratio closes. drop: set of (step, asset)
+    lines to omit (missing candles); a step may end up empty."""
+    steps = []
+    for k in range(288):
+        step = []
+        for a in UNIVERSE:
+            if drop and (k, a) in drop:
+                continue
+            c = closes[a][k]
+            o = opens[a][k] if opens else (closes[a][k - 1] if k else 1.0)
+            ci, oi = int(c * SCALE[a] * PBTC), int(o * SCALE[a] * PBTC)
+            step.append({"asset": a, "t": BASE_T + k * STEP_MS, "o": oi,
+                         "h": max(ci, oi), "l": min(ci, oi), "c": ci})
+        steps.append(step)
+    return steps
+
+
+def synth(seed, regime):
+    """Seeded synthetic window. Shared factor (correlated assets) plus
+    idiosyncratic noise at practice volatilities; drift schedule per
+    regime with small per-seed jitter so seeds are not clones."""
+    rng = random.Random(seed)
+    segments = {
+        "chop": [(288, 0.0)],
+        "flat": [(288, 0.0)],
+        "up": [(288, 0.00035)],
+        "down": [(288, -0.00035)],
+        "rally_late": [(228, 0.0), (60, 0.0016)],
+        "rally_crash": [(144, 0.00055), (144, -0.00055)],
+        "crash_rally": [(144, -0.00055), (144, 0.00055)],
+        "early_rally": [(24, 0.0), (72, 0.0013), (192, -0.0001)],
+        "gap_crash": [(228, 0.0), (36, 0.0022), (24, 0.0)],
+    }[regime]
+    drifts = []
+    for n, d in segments:
+        drifts += [d * rng.uniform(0.85, 1.15)] * n
+    vol_scale = 0.15 if regime == "flat" else 1.0
+    closes = {}
+    common = [rng.gauss(0, 1) for _ in range(288)]
+    for a in UNIVERSE:
+        p, series = 1.0, []
+        for k, d in enumerate(drifts):
+            shock = (common[k] * 0.7 + rng.gauss(0, 1) * 0.7) \
+                * VOLS[a] * vol_scale
+            p *= max(0.5, 1.0 + d + shock)
+            series.append(p)
+        closes[a] = series
+    opens = None
+    drop = None
+    if regime == "gap_crash":
+        # One-candle -40% gap at step 264: open and close both gap, so no
+        # exit rule can dodge it; only pre-committed exposure bounds it.
+        opens = {a: [closes[a][k - 1] if k else 1.0 for k in range(288)]
+                 for a in UNIVERSE}
+        for a in UNIVERSE:
+            for k in range(264, 288):
+                closes[a][k] *= 0.6
+            opens[a][264] = closes[a][263] * 0.6
+            for k in range(265, 288):
+                opens[a][k] = closes[a][k - 1]
+    return _steps_from_closes(closes, opens, drop)
+
+
+def synth_missing(seed):
+    """Down/chop window with ~2% of asset lines and two whole steps
+    missing: step counting, pending expiry and insurance retry under
+    holes in the feed."""
+    steps = synth(seed, "down")
+    rng = random.Random(seed + 777)
+    out = []
+    for k, step in enumerate(steps):
+        if k in (150, 277):
+            out.append([])
+            continue
+        out.append([cd for cd in step if rng.random() > 0.02])
+    return out
+
+
+def uniform(total_return):
+    """Noiseless uniform path for all assets (insurance worst case)."""
+    factor = (1.0 + total_return) ** (1.0 / 288)
+    closes = {a: [factor ** (k + 1) for k in range(288)] for a in UNIVERSE}
+    return _steps_from_closes(closes)
+
+
+def load_practice(kit_dir):
+    """Kit practice dataset, BTC-quoted exactly as the grader does."""
+    candles = Path(kit_dir) / "dataset" / "candles"
+
+    def load(asset):
+        with gzip.open(candles / f"{asset}.ndjson.gz", "rt") as f:
+            return [json.loads(line) for line in f]
+
+    btc = load("BTC")
+    series = {a: load(a) for a in UNIVERSE}
+    steps = []
+    for k in range(288):
+        step = []
+        for a in UNIVERSE:
+            x, b = series[a][k], btc[k]
+            assert x["t"] == b["t"]
+            o = int(x["o"]) * PBTC // int(b["o"])
+            c = int(x["c"]) * PBTC // int(b["c"])
+            h = max(o, c, int(x["h"]) * PBTC // int(b["l"]))
+            l = min(o, c, int(x["l"]) * PBTC // int(b["h"]))
+            step.append({"asset": a, "t": x["t"], "o": o, "h": h, "l": l,
+                         "c": c})
+        steps.append(step)
+    return steps
+
+
+REGIMES = ["chop", "flat", "up", "down", "rally_late", "rally_crash",
+           "crash_rally", "early_rally", "gap_crash", "missing"]
+
+
+def window_for(regime, seed):
+    return synth_missing(seed) if regime == "missing" else synth(seed, regime)
+
+
+def evaluate(params, seed_base, seeds_per_regime):
+    rows = {}
+    for i, regime in enumerate(REGIMES):
+        scores, dds, trades, zero = [], [], [], 0
+        for s in range(seeds_per_regime):
+            steps = window_for(regime, seed_base + 1000 * s + 37 * i)
+            r, _, _ = run_bot(steps, params)
+            scores.append(r["score"])
+            dds.append(r["dd"])
+            trades.append(r["trades"])
+            zero += 1 if r["trades"] == 0 else 0
+        rows[regime] = {
+            "mean": statistics.mean(scores),
+            "worst": min(scores),
+            "dd": statistics.mean(dds),
+            "trades": statistics.mean(trades),
+            "zero_fill": zero,
+        }
+    rows["_overall"] = {
+        "mean": statistics.mean(r["mean"] for r in rows.values()),
+        "worst_regime_mean": min(r["mean"] for r in rows.values()),
+        "worst_seed": min(r["worst"] for r in rows.values()),
+        "zero_fill": sum(r["zero_fill"] for r in rows.values()),
+    }
+    return rows
+
+
+def print_rows(title, rows):
+    print(title)
+    for regime in REGIMES:
+        r = rows[regime]
+        print(f"  {regime:<12} mean={r['mean']:.4f} worst={r['worst']:.4f} "
+              f"dd={r['dd']:.2%} trades={r['trades']:.1f} "
+              f"zero_fill={r['zero_fill']}")
+    o = rows["_overall"]
+    print(f"  OVERALL mean={o['mean']:.4f} "
+          f"worst_regime={o['worst_regime_mean']:.4f} "
+          f"worst_seed={o['worst_seed']:.4f} zero_fill={o['zero_fill']}")
+
+
+# ---------------------------------------------------------------- checks
+def checks():
+    ok = True
+    for name, steps in [("uniform -10%", uniform(-0.10)),
+                        ("uniform -28.7%", uniform(-0.287)),
+                        ("uniform flat", uniform(0.0)),
+                        ("uniform +5%", uniform(0.05))]:
+        r, _, _ = run_bot(steps)
+        good = r["trades"] >= 1
+        ok &= good
+        print(f"insurance {name}: trades={r['trades']} "
+              f"score={r['score']:.4f} {'OK' if good else 'FAIL'}")
+
+    # Planned insurance asset missing on its planned step and the next:
+    # winner in this uniform fall is RAY; drop RAY lines at steps
+    # 276-278, the bot must replan/retry and still fill.
+    steps = uniform(-0.10)
+    steps = [[cd for cd in step
+              if not (cd["asset"] == "RAY" and 276 <= k <= 278)]
+             for k, step in enumerate(steps)]
+    r, _, _ = run_bot(steps)
+    good = r["trades"] >= 1
+    ok &= good
+    print(f"insurance RAY missing 276-278: trades={r['trades']} "
+          f"score={r['score']:.4f} {'OK' if good else 'FAIL'}")
+
+    # Determinism on a noisy window.
+    steps = synth(424242, "rally_crash")
+    _, d1, _ = run_bot(steps)
+    _, d2, _ = run_bot(steps)
+    digest = hashlib.sha1(("\n".join(d1) + "\n").encode()).hexdigest()
+    good = d1 == d2
+    ok &= good
+    print(f"determinism: {len(d1)} decisions sha1={digest} "
+          f"{'OK' if good else 'FAIL'}")
+
+    # Brake streak counts completed steps, not lines: equity below the
+    # brake line for ONE completed step (three asset lines) must not
+    # trigger; a second completed step below must.
+    bot = botmod.Bot()
+    bot.qty["ETH"] = PBTC  # 1 ETH, marked via latest close
+    bot.latest["ETH"] = int(0.5 * PBTC)
+    bot.latest_step["ETH"] = 0
+    bot.btc = int(0.4 * PBTC)  # equity 0.9, peak 1.0, brake line 0.97
+    bot.step, bot.last_t = 10, BASE_T + 10 * STEP_MS
+    bot.closes["ETH"] = {10: int(0.5 * PBTC)}
+    bot._on_new_step(11, BASE_T + 11 * STEP_MS)
+    one_step = bot.braking_until < 0 and bot.brake_streak == 1
+    bot._on_new_step(12, BASE_T + 12 * STEP_MS)
+    two_steps = bot.braking_until >= 0
+    good = one_step and two_steps
+    ok &= good
+    print(f"brake streak per completed step: one_step_no_trigger={one_step} "
+          f"two_steps_trigger={two_steps} {'OK' if good else 'FAIL'}")
+
+    # Pending order expiry: buy decided step 276, asset missing at 277,
+    # next line at 278 must see the order expired (rejected), not reserved,
+    # and insurance must replan/retry and still fill.
+    steps = uniform(-0.10)
+    steps = [[cd for cd in step
+              if not (cd["asset"] == "RAY" and k == 277)]
+             for k, step in enumerate(steps)]
+    r, _, _ = run_bot(steps)
+    good = r["trades"] >= 1 and r["rejected"] >= 1
+    ok &= good
+    print(f"pending expiry + insurance retry (RAY missing 277): "
+          f"trades={r['trades']} rejected={r['rejected']} "
+          f"{'OK' if good else 'FAIL'}")
+
+    # Step index from timestamp: final-window timestamps are absolute
+    # (first close 2026-12-11T12:15Z = step 0), gaps count, and no order
+    # is decided at step 287.
+    bot = botmod.Bot()
+    s0 = bot._step_of(botmod.FINAL_FIRST_T)
+    s_gap = bot._step_of(botmod.FINAL_FIRST_T + 5 * STEP_MS)
+    steps = uniform(-0.10)
+    for k, step in enumerate(steps):
+        for cd in step:
+            cd["t"] = botmod.FINAL_FIRST_T + k * STEP_MS
+    r, decisions, _ = run_bot(steps)
+    good = s0 == 0 and s_gap == 5 and r["trades"] >= 1
+    ok &= good
+    print(f"final-window step index: first={s0} after_gap={s_gap} "
+          f"trades={r['trades']} {'OK' if good else 'FAIL'}")
+
+    # Gap crash exposure bound, several caps for the record.
+    for cap in (45, 60, 75, 90):
+        rows = [run_bot(synth(20000 + 1000 * s, "gap_crash"),
+                        {"max_exposure_pct": cap})[0] for s in range(10)]
+        print(f"gap_crash cap={cap}: mean score="
+              f"{statistics.mean(r['score'] for r in rows):.4f} "
+              f"mean dd={statistics.mean(r['dd'] for r in rows):.2%} "
+              f"worst dd={max(r['dd'] for r in rows):.2%}")
+    print("checks", "OK" if ok else "FAILED")
+    return ok
+
+
+def calibration(kit_dir=None):
+    practice = load_practice(kit_dir) if kit_dir else None
+    variants = []
+    for min_sma in (96, 128, 160, 192):
+        variants.append((f"min_sma={min_sma} cap=60",
+                         {"min_sma": min_sma, "max_exposure_pct": 60}))
+    for cap in (45, 75, 90):
+        variants.append((f"min_sma=192 cap={cap}",
+                         {"min_sma": 192, "max_exposure_pct": cap}))
+    for size in (20, 25):
+        variants.append((f"min_sma=192 cap=60 size={size}",
+                         {"min_sma": 192, "max_exposure_pct": 60,
+                          "size": size}))
+    for name, params in variants:
+        rows = evaluate(params, seed_base=20000, seeds_per_regime=12)
+        line = (f"{name:<28} calib mean={rows['_overall']['mean']:.4f} "
+                f"worst_regime={rows['_overall']['worst_regime_mean']:.4f} "
+                f"worst_seed={rows['_overall']['worst_seed']:.4f} "
+                f"zero_fill={rows['_overall']['zero_fill']}")
+        if practice:
+            r, _, _ = run_bot(practice, params)
+            line += (f" | practice score={r['score']:.4f} "
+                     f"final={r['final']:.4f} dd={r['dd']:.2%} "
+                     f"trades={r['trades']}")
+        print(line)
+        for regime in ("early_rally", "gap_crash", "down", "chop"):
+            r = rows[regime]
+            print(f"    {regime:<12} mean={r['mean']:.4f} "
+                  f"worst={r['worst']:.4f} dd={r['dd']:.2%}")
+
+
+def holdout(kit_dir=None):
+    rows = evaluate(None, seed_base=90000, seeds_per_regime=30)
+    print_rows("holdout (seeds 90000s, 30/regime, defaults, never tuned on):",
+               rows)
+    if kit_dir:
+        r, decisions, _ = run_bot(load_practice(kit_dir))
+        digest = hashlib.sha1(("\n".join(decisions) + "\n").encode()).hexdigest()
+        non_hold = sum(1 for d in decisions if '"hold"' not in d)
+        print(f"practice: score={r['score']:.6f} final={r['final']:.6f} "
+              f"dd={r['dd']:.4%} trades={r['trades']} "
+              f"rejected={r['rejected']} decisions={len(decisions)} "
+              f"non_hold={non_hold} sha1={digest}")
+
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    kit = None
+    if "--kit" in args:
+        kit = args[args.index("--kit") + 1]
+    mode = args[0] if args and not args[0].startswith("--") else "all"
+    if mode in ("checks", "all"):
+        if not checks():
+            sys.exit(1)
+    if mode in ("calibration", "all"):
+        calibration(kit)
+    if mode in ("holdout", "all"):
+        holdout(kit)

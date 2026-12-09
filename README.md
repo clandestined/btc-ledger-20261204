@@ -10,10 +10,12 @@ final BTC × (1 − worst drawdown).
 
 The bot is a **slow-breakout rider**: it waits for a close 2% above its
 48-hour average, held for two steps while the 12-hour return is still
-positive, then rides the trend with a trailing stop, a take-profit, and a hard
-equity-drawdown brake. It never buys a dip. See
-[STRATEGY.md](STRATEGY.md) for the full write-up, the practice-window
-measurements, and the multi-window validation.
+positive, then rides the trend with a trailing stop, a take-profit, an
+equity-drawdown brake, and a 60% aggregate exposure cap. It never buys a
+dip, keeps at most one order unresolved so its ledger mirror stays exact,
+and guarantees itself at least one filled trade (the prize bar) even in a
+falling window. See [STRATEGY.md](STRATEGY.md) for the full write-up and
+[validate.py](validate.py) for the deterministic validation harness.
 
 ## Run
 
@@ -28,5 +30,5 @@ the same candles always give the same decisions.
 
 ## Practice-window result (kit's dev data, local replay)
 
-- Final: **1.0487 BTC**, worst drawdown **1.42%**, score **1.0338 BTC**,
-  8 trades, 0 rejected.
+- Final: **1.0366 BTC**, worst drawdown **0.74%**, score **1.0290 BTC**,
+  6 trades, 0 rejected.
