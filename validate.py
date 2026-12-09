@@ -16,8 +16,13 @@ grader's ledger, plus hard checks for the failure modes that matter:
     most 2 BTC steps missing in 272-287, with the exact remainder
     (ETH prints isolated by ETH/BTC missing steps) characterised and
     tested, including an adversarial 11-drop legal pattern that beat
-    the previous strongest-asset design and 5,000 random legal patterns
-    including BTC-missing steps;
+    the previous strongest-asset design, legal counterexamples where
+    alternating normal SOL/RAY breakout entries (rejected for missing
+    fill candles) block every ETH print until the entry guard holds
+    them from step 271 while unfilled, and 5,000 random legal patterns
+    including BTC-missing steps (with the lock-off design run on the
+    same sweeps for comparison, and per-trial equivalence between
+    zero-fill and the no-consecutive-ETH-print remainder asserted);
   * take-profit: a TP sell rejected for a missing candle must retry and
     fill (tp_done is marked on fill, not on decision);
   * stale pending: an order whose asset vanishes at its due step must
@@ -446,6 +451,24 @@ def checks(kit_dir=None):
     print(f"seed disjointness: calibration {min(calib)}-{max(calib)} "
           f"({len(calib)} windows) vs holdout {min(hold)}-{max(hold)} "
           f"({len(hold)} windows), overlap 0 OK")
+
+    def buy_trace(steps, params=None):
+        """(result, [(step, asset), ...] buy decisions) for sensitivity
+        assertions that must see WHICH asset was bought at WHICH step,
+        not just trade/rejection counts: a count-only assertion passes
+        under designs that buy the wrong asset (see the ETH-lock test
+        below, where lock-off buys SOL 272 with identical counts)."""
+        bot = botmod.Bot(params)
+        buys = []
+
+        def decide(cd):
+            d = bot.decide(cd["asset"], cd["t"], cd["o"], cd["h"],
+                           cd["l"], cd["c"])
+            if d.get("action") == "buy":
+                buys.append(((cd["t"] - BASE_T) // STEP_MS, cd["asset"]))
+            return d
+
+        return Engine(steps).run(decide).score(), buys
     for name, steps in [("uniform -10%", uniform(-0.10)),
                         ("uniform -28.7%", uniform(-0.287)),
                         ("uniform flat", uniform(0.0)),
@@ -467,11 +490,17 @@ def checks(kit_dir=None):
     steps = [[cd for cd in step
               if not (cd["asset"] == "ETH" and k == 272)]
              for k, step in enumerate(steps)]
-    r, _, _ = run_bot(steps)
-    good = r["trades"] == 1 and r["rejected"] == 0
+    r, buys = buy_trace(steps)
+    r_old, buys_old = buy_trace(steps, {"insure_eth_lock": False})
+    # Identity asserted, not counts: lock-off buys SOL at 272 and fills
+    # with the same trades=1/rejected=0, so a count-only version of
+    # this test passed with the lock removed.
+    good = buys == [(273, "ETH")] and r["trades"] == 1 \
+        and r["rejected"] == 0 and buys_old == [(272, "SOL")]
     ok &= good
     print(f"insurance ETH-lock ignores strong SOL, ETH missing 272 "
-          f"buys 273: trades={r['trades']} rejected={r['rejected']} "
+          f"buys 273: buys={buys} trades={r['trades']} "
+          f"rejected={r['rejected']} lock_off_buys={buys_old} "
           f"score={r['score']:.4f} {'OK' if good else 'FAIL'}")
 
     # End-of-window missing patterns (steps 272-287). ETH-lock fills iff
@@ -483,21 +512,6 @@ def checks(kit_dir=None):
         steps = uniform(-0.10)
         return [[cd for cd in step if (k, cd["asset"]) not in drop]
                 for k, step in enumerate(steps)]
-
-    def buy_trace(steps, params=None):
-        """(result, [(step, asset), ...] buy decisions) for sensitivity
-        assertions that must see WHICH asset was bought, not just counts."""
-        bot = botmod.Bot(params)
-        buys = []
-
-        def decide(cd):
-            d = bot.decide(cd["asset"], cd["t"], cd["o"], cd["h"],
-                           cd["l"], cd["c"])
-            if d.get("action") == "buy":
-                buys.append(((cd["t"] - BASE_T) // STEP_MS, cd["asset"]))
-            return d
-
-        return Engine(steps).run(decide).score(), buys
 
     patterns = [
         ("SOL missing 272-287, ETH fills",
@@ -639,6 +653,70 @@ def checks(kit_dir=None):
           f"trades={r['trades']} rejected={r['rejected']} "
           f"{'OK' if good else 'FAIL'}")
 
+    # Entry-guard counterexamples, SHIPPED params (not FAST: the normal
+    # breakout entries are the mechanism, so the SMA must be live).
+    # Alternating SOL/RAY breakout entries, each rejected for a missing
+    # fill candle, leave a pending order blocking every ETH print in
+    # 272-286. Both patterns are legal (exactly 5 missing per asset,
+    # no BTC step missing) and ETH prints consecutive pairs, so the
+    # exact-iff guarantee was false until normal non-ETH entries were
+    # held from step 271 while unfilled. Guard off must reproduce
+    # trades=0/rejected=11 (sensitivity control); guard on fills.
+    def rally_closes(assets, start):
+        closes = {}
+        for a in UNIVERSE:
+            if a in assets:
+                series, price = [1.0] * start, 1.0
+                for k in range(start, 288):
+                    price *= 1.03 if k < start + 2 else 1.004
+                    series.append(price)
+                closes[a] = series
+            else:
+                closes[a] = [1.0] * 288
+        return _steps_from_closes(closes)
+
+    counterexamples = [
+        # SOL/RAY break out at 272-273; ETH insurance buy 272 rejected
+        # (ETH missing 273), then SOL 273 / RAY 274 / SOL 276 ... each
+        # pending order blocks the next ETH print (274-275, 277-278,
+        # ... are consecutive ETH pairs that never get an attempt).
+        ("sol-ray entries block eth pairs",
+         rally_closes({"SOL", "RAY"}, 272),
+         {(k, "ETH") for k in (273, 276, 279, 282, 285)}
+         | {(k, "SOL") for k in (274, 277, 280, 283, 286)}
+         | {(k, "RAY") for k in (275, 278, 281, 284, 287)},
+         [(272, "ETH"), (274, "ETH")]),
+        # Phase-shifted: ETH itself breakouts first (normal entry 271,
+        # rejected, ETH missing 272), then SOL 272 / RAY 273 / SOL 275
+        # ... block ETH pairs 273-274, 276-277, ... through 286.
+        ("eth entry then sol-ray entries block eth pairs",
+         rally_closes({"ETH", "SOL", "RAY"}, 270),
+         {(k, "ETH") for k in (272, 275, 278, 281, 284)}
+         | {(k, "SOL") for k in (273, 276, 279, 282, 285)}
+         | {(k, "RAY") for k in (274, 277, 280, 283, 286)},
+         [(271, "ETH"), (273, "ETH")]),
+    ]
+    for name, base_steps, drop, want_first_buys in counterexamples:
+        assert all(sum(1 for kk, aa in drop if aa == a) <= 5
+                   for a in UNIVERSE), name
+        eth_prints = {k for k in range(272, 288)
+                      if (k, "ETH") not in drop}
+        assert any(k + 1 in eth_prints for k in eth_prints if k <= 286), \
+            name
+        steps = [[cd for cd in step if (k, cd["asset"]) not in drop]
+                 for k, step in enumerate(base_steps)]
+        r, buys = buy_trace(steps)
+        r_off, buys_off = buy_trace(steps,
+                                    {"insure_entry_guard": False})
+        good = r["trades"] >= 1 and buys[:2] == want_first_buys \
+            and r_off["trades"] == 0 and r_off["rejected"] == 11
+        ok &= good
+        print(f"insurance entry-guard counterexample {name}: "
+              f"guard trades={r['trades']} first_buys={buys[:2]} "
+              f"guard_off trades={r_off['trades']} "
+              f"rejected={r_off['rejected']} buys={len(buys_off)} "
+              f"{'OK' if good else 'FAIL'}")
+
     # Random legal patterns, uniform -10% (insurance is the only trade):
     # (a) no BTC missing, exactly 5 missing per asset in 272-287:
     #     guaranteed fill, zero_fill must be 0;
@@ -649,8 +727,12 @@ def checks(kit_dir=None):
     #     patterns where ETH prints contain no consecutive pair,
     #     counted independently from the pattern, proving the
     #     remainder characterisation on the sweep.
-    def legal_sweep(seed_base, trials, btc_missing):
-        zero = remainder = 0
+    def legal_sweep(seed_base, trials, btc_missing, params=None):
+        # Per-trial mismatch tracks the exact-iff claim trial by trial:
+        # zero-fill must happen exactly on patterns with no consecutive
+        # ETH print pair. Aggregate equality (zero == remainder) alone
+        # would also pass if failures and lucky fills cancelled out.
+        zero = remainder = mismatch = 0
         for trial in range(trials):
             rng = random.Random(seed_base + trial)
             btc = set(rng.sample(range(272, 288), btc_missing)) \
@@ -661,34 +743,60 @@ def checks(kit_dir=None):
                 | {(k, a) for a in UNIVERSE for k in own[a]}
             eth_prints = {k for k in range(272, 288)
                           if k not in btc and k not in own["ETH"]}
-            if not any(k + 1 in eth_prints for k in eth_prints
-                       if k <= 286):
-                remainder += 1
-            r, _, _ = run_bot(drop_pattern(drop), FAST)
-            zero += 1 if r["trades"] == 0 else 0
-        return zero, remainder
+            no_pair = not any(k + 1 in eth_prints for k in eth_prints
+                              if k <= 286)
+            remainder += 1 if no_pair else 0
+            r, _, _ = run_bot(drop_pattern(drop),
+                              FAST if params is None else params)
+            zero_fill = r["trades"] == 0
+            zero += 1 if zero_fill else 0
+            mismatch += 1 if zero_fill != no_pair else 0
+        return zero, remainder, mismatch
 
-    zero, remainder = legal_sweep(LEGAL_SEED_BASE, LEGAL_PATTERNS, 0)
-    good = zero == 0 and remainder == 0
+    zero, remainder, mismatch = legal_sweep(LEGAL_SEED_BASE,
+                                            LEGAL_PATTERNS, 0)
+    good = zero == 0 and remainder == 0 and mismatch == 0
     ok &= good
     print(f"insurance legal random no-BTC (5/asset, {LEGAL_PATTERNS} "
           f"patterns): zero_fill={zero} remainder={remainder} "
-          f"{'OK' if good else 'FAIL'}")
-    zero, remainder = legal_sweep(LEGAL_BTC2_SEED_BASE,
-                                  LEGAL_BTC2_PATTERNS, 2)
-    good = zero == 0 and remainder == 0
+          f"mismatch={mismatch} {'OK' if good else 'FAIL'}")
+    zero, remainder, mismatch = legal_sweep(LEGAL_BTC2_SEED_BASE,
+                                            LEGAL_BTC2_PATTERNS, 2)
+    good = zero == 0 and remainder == 0 and mismatch == 0
     ok &= good
     print(f"insurance legal random 2-BTC-missing (5/asset, "
           f"{LEGAL_BTC2_PATTERNS} patterns): zero_fill={zero} "
-          f"remainder={remainder} {'OK' if good else 'FAIL'}")
-    zero, remainder = legal_sweep(LEGAL_BTC_SEED_BASE,
-                                  LEGAL_BTC_PATTERNS, 5)
-    good = zero == remainder
+          f"remainder={remainder} mismatch={mismatch} "
+          f"{'OK' if good else 'FAIL'}")
+    zero, remainder, mismatch = legal_sweep(LEGAL_BTC_SEED_BASE,
+                                            LEGAL_BTC_PATTERNS, 5)
+    good = zero == remainder and mismatch == 0
     ok &= good
     print(f"insurance legal random 5-BTC-missing (5/asset, "
           f"{LEGAL_BTC_PATTERNS} patterns): zero_fill={zero} "
           f"eth-no-consecutive remainder={remainder} "
+          f"mismatch={mismatch} {'OK' if good else 'FAIL'}")
+    # Lock-off comparison on the SAME sweeps, so the figures cited in
+    # STRATEGY.md are reproduced here: strongest-asset design scores
+    # 0/1,000 with no BTC missing (but fails the adversarial legal
+    # pattern above) and 4/5,000 under saturation, trading the
+    # provable guarantee for better average luck there. Its per-trial
+    # mismatch against the ETH-pair remainder is nonzero by design.
+    zero_off, _, _ = legal_sweep(LEGAL_SEED_BASE, LEGAL_PATTERNS, 0,
+                                 dict(FAST, insure_eth_lock=False))
+    good = zero_off == 0
+    ok &= good
+    print(f"insurance legal random no-BTC lock-off comparison "
+          f"({LEGAL_PATTERNS} patterns): zero_fill={zero_off} "
           f"{'OK' if good else 'FAIL'}")
+    zero_off, _, mismatch_off = legal_sweep(
+        LEGAL_BTC_SEED_BASE, LEGAL_BTC_PATTERNS, 5,
+        dict(FAST, insure_eth_lock=False))
+    good = zero_off == 4 and mismatch_off > 0
+    ok &= good
+    print(f"insurance legal random 5-BTC-missing lock-off comparison "
+          f"({LEGAL_BTC_PATTERNS} patterns): zero_fill={zero_off} "
+          f"mismatch={mismatch_off} {'OK' if good else 'FAIL'}")
 
     # Take-profit rejection regression: ETH flat, then +0.4%/step from
     # step 200. Bot buys ETH (step 206), TP sell decided step 219; drop
@@ -858,11 +966,10 @@ def checks(kit_dir=None):
                   f"trades={r['trades']} score={r['score']:.4f} "
                   f"dd={r['dd']:.2%} {'OK' if good else 'FAIL'}")
 
-    # Insurance plan / min_index: shipped ETH-lock plans ETH at
-    # min_index 0 regardless of snapshot strength, and plans nothing
-    # on a same-step replan after ETH's line passed (min_index 1: the
-    # next ETH line is the attempt). The ablation path (lock off)
-    # still replans to SOL, whose line is still ahead.
+    # Insurance plan / min_index: shipped ETH-lock writes NO plan at
+    # any min_index (decide() attempts by asset alone and never reads
+    # one; a persisted plan was dead state). The ablation path (lock
+    # off) still replans to SOL, whose line is still ahead.
     bot = botmod.Bot()
     for a, roc in (("ETH", 1.1), ("SOL", 2.0), ("RAY", 1.5)):
         bot.closes[a] = {227: PBTC, 275: int(roc * PBTC)}
@@ -870,14 +977,13 @@ def checks(kit_dir=None):
         bot.latest_step[a] = 275
     bot._plan_insurance(276, 275, min_index=0)
     lock_plan = bot.insurance_plan
-    bot.insurance_plan = None
     bot._plan_insurance(276, 275, min_index=1)
     lock_replan = bot.insurance_plan
     bot_old = botmod.Bot({"insure_eth_lock": False})
     bot_old.closes, bot_old.latest = bot.closes, bot.latest
     bot_old.latest_step = bot.latest_step
     bot_old._plan_insurance(276, 275, min_index=1)
-    good = lock_plan == ("ETH", 276) and lock_replan is None \
+    good = lock_plan is None and lock_replan is None \
         and bot_old.insurance_plan == ("SOL", 276)
     ok &= good
     print(f"insurance plan eth-lock/min_index: plan={lock_plan} "
@@ -916,7 +1022,12 @@ def checks(kit_dir=None):
     # Defensive round-5 guards, one unit check each:
     # (a) CLI non-int t holds instead of crashing decide(): string,
     # null, bool (an int subclass) and float (would truncate) all
-    # hold; a valid integer t line after them still answers hold;
+    # hold, and the stream stays aligned afterwards: a valid ETH line
+    # at BASE_T holds (step 0), then a valid ETH line at step 272
+    # buys insurance. Exact output asserted: counting holds alone
+    # passed with the old int(c["t"]) truncation restored (the float
+    # line truncated to BASE_T and still held, shifting nothing the
+    # count could see; here it would add a sixth hold before the buy);
     proc = subprocess.run(
         [sys.executable, str(Path(__file__).parent / "main.py")],
         input='{"asset":"ETH","t":"soon","open":1,"high":1,"low":1,'
@@ -925,12 +1036,15 @@ def checks(kit_dir=None):
               '"close":1}\n'
               '{"asset":"ETH","t":true,"open":1,"high":1,"low":1,'
               '"close":1}\n'
-              '{"asset":"ETH","t":1796084100000.5,"open":1,"high":1,'
+              f'{{"asset":"ETH","t":{BASE_T}.5,"open":1,"high":1,'
               '"low":1,"close":1}\n'
-              '{"asset":"ETH","t":1796084100000,"open":1,"high":1,'
-              '"low":1,"close":1}\n',
+              f'{{"asset":"ETH","t":{BASE_T},"open":1,"high":1,'
+              '"low":1,"close":1}\n'
+              f'{{"asset":"ETH","t":{BASE_T + 272 * STEP_MS},'
+              '"open":1,"high":1,"low":1,"close":1}\n',
         capture_output=True, text=True, timeout=30)
-    cli_ok = proc.returncode == 0 and proc.stdout.count('"hold"') == 5
+    cli_ok = proc.returncode == 0 and proc.stdout.splitlines() == \
+        ['{"action":"hold"}'] * 5 + ['{"action":"buy","pct":20}']
     # (b) backward t ignored; brake streak never goes negative;
     bot = botmod.Bot()
     bot.decide("ETH", BASE_T + 10 * STEP_MS, PBTC, PBTC, PBTC, PBTC)
@@ -953,13 +1067,22 @@ def checks(kit_dir=None):
                    "amount": PBTC, "insurance": False, "tp": True}
     bot._apply_pending_fill(PBTC // 2)
     streak_ok = "ETH" not in bot.position and bot.streak["ETH"] == 0
-    # (d) open<=0 insurance rejection replans onto the same line;
+    # (d) open<=0 insurance rejection retries on the same line,
+    # tested through decide() (the shipped ETH-lock path reads no
+    # insurance_plan, so asserting a plan write would test dead
+    # state): ETH insurance buy pending from step 272, ETH line at
+    # 273 with open 0 must answer buy 20 again at once;
     bot = botmod.Bot()
-    bot.step = 273
-    bot.pending = {"asset": "ETH", "side": "buy", "t": BASE_T, "step": 272,
+    bot.origin_t = BASE_T
+    bot.step, bot.last_t = 272, BASE_T + 272 * STEP_MS
+    bot.pending = {"asset": "ETH", "side": "buy",
+                   "t": BASE_T + 272 * STEP_MS, "step": 272,
                    "amount": PBTC // 5, "insurance": True, "tp": False}
-    bot._apply_pending_fill(0)
-    open_ok = bot.pending is None and bot.insurance_plan == ("ETH", 273)
+    d = bot.decide("ETH", BASE_T + 273 * STEP_MS, 0, PBTC, PBTC, PBTC)
+    open_ok = d == {"action": "buy", "pct": 20} \
+        and bot.pending is not None \
+        and bot.pending["asset"] == "ETH" \
+        and bot.pending["step"] == 273 and bot.filled_trades == 0
     # (e) ablation-path fallback roc: asset with no base is skipped,
     # never roc=0.0 beating a falling asset's real negative roc;
     bot = botmod.Bot({"insure_eth_lock": False})
@@ -976,11 +1099,32 @@ def checks(kit_dir=None):
     bot.closes["ETH"] = {153: 12345}
     ago_ok = bot._close_ago("ETH", 48) == 12345 \
         and bot._close_ago("ETH", 48, max_back=4) is None
-    good = cli_ok and back_ok and streak_ok and open_ok and roc_ok and ago_ok
+    # (g) prev_completed_step across a whole-step gap: last completed
+    # step 271, steps 272-273 wholly missing, next line at 274.
+    # prev_completed_step must stay 271 (the last step that actually
+    # printed), not step-1=273, and the ablation insurance plan must
+    # read the 271 snapshot (SOL strongest there) rather than the
+    # latest-close fallback (ETH strongest there, by construction).
+    bot = botmod.Bot({"insure_eth_lock": False})
+    bot.origin_t = BASE_T
+    bot.step, bot.last_t = 271, BASE_T + 271 * STEP_MS
+    bot.closes["ETH"] = {223: PBTC, 271: PBTC}
+    bot.closes["SOL"] = {223: PBTC, 271: 2 * PBTC}
+    bot.latest = {"ETH": 3 * PBTC, "SOL": 2 * PBTC}
+    bot.latest_step = {"ETH": 271, "SOL": 271}
+    # ETH line at 274: plan (SOL, from the 271 snapshot) survives it;
+    # had prev_completed_step been 273, the fallback would plan ETH
+    # and this line would buy instead of holding.
+    bot.decide("ETH", BASE_T + 274 * STEP_MS, PBTC, PBTC, PBTC, PBTC)
+    prev_ok = bot.prev_completed_step == 271 \
+        and bot.insurance_plan == ("SOL", 274)
+    good = cli_ok and back_ok and streak_ok and open_ok and roc_ok \
+        and ago_ok and prev_ok
     ok &= good
     print(f"defensive round-5 (cli_t={cli_ok} backward_t={back_ok} "
           f"streak_reset={streak_ok} open0_replan={open_ok} "
-          f"roc_fallback={roc_ok} close_ago_outage={ago_ok}): "
+          f"roc_fallback={roc_ok} close_ago_outage={ago_ok} "
+          f"prev_completed_gap={prev_ok}): "
           f"{'OK' if good else 'FAIL'}")
 
     # 5-step contiguous outage synthetic rally, exact entry step
@@ -1041,9 +1185,12 @@ def calibration(kit_dir=None):
                       (20, 41), (20, 42), (21, 42), (20, 61)):
         variants.append((f"size={size} cap={cap}",
                          {"size": size, "max_exposure_pct": cap}))
-    for ins, urg in ((272, 276), (274, 278), (276, 279), (276, 283)):
-        variants.append((f"insure={ins} urgent={urg}",
-                         {"insure_step": ins, "insure_urgent": urg}))
+    # Insurance timing: sweep insure_step only. insure_urgent is a
+    # dead parameter on the shipped ETH-lock path (attempts run every
+    # ETH line from insure_step; urgent only gates the lock-off
+    # ablation), so sweeping it produced duplicate identical rows.
+    for ins in (272, 274, 276):
+        variants.append((f"insure_step={ins}", {"insure_step": ins}))
     variants.append(("insure eth_lock=False (strongest ETH/SOL)",
                      {"insure_eth_lock": False}))
     variants.append(("insure eth_lock=False avoid_ray=False",
@@ -1076,7 +1223,7 @@ def calibration(kit_dir=None):
                      f"final={r['final']:.4f} dd={r['dd']:.2%} "
                      f"trades={r['trades']}")
         print(line)
-        if name.startswith("insure="):
+        if name.startswith("insure_step="):
             merged = dict(botmod.PARAMS)
             merged.update(params)
             zero, n = insurance_robustness(merged, n=ROBUSTNESS_PATTERNS)

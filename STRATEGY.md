@@ -86,7 +86,17 @@ remaining lines act.
   first-line asset is the hardening: an ETH order rejected for a missing
   fill candle is proven missing by the very next line (SOL) in that same
   step, so no attempt ever blocks a later ETH line, and every ETH print
-  in the window is an attempt. The previous design — strongest ETH/SOL
+  in the window is an attempt. Normal SOL/RAY breakout entries are also
+  held from step 271 while no trade has filled: a pending SOL/RAY order
+  decided at step 271 or later blocks the next step's ETH line, and
+  alternating SOL/RAY entries rejected for missing fill candles can
+  block every ETH print in the window — legal patterns (exactly five
+  missing candles per asset, no BTC step missing, ETH printing
+  consecutive pairs) finished with zero trades and 11 rejections before
+  the guard. Guarding only the insurance path itself was not enough;
+  every entry path that can block the guarantee is guarded. The guard
+  costs nothing measured: practice, calibration prior and holdout mean
+  are identical with it on (see below). The previous design — strongest ETH/SOL
   asset from the previous completed step's snapshot, first line seen from
   step 276, kept behind `insure_eth_lock=False` for the calibration
   comparison — had blind spots: a SOL/RAY attempt rejected at its fill
@@ -120,8 +130,11 @@ remaining lines act.
   exactly 5 BTC steps missing plus 5 per asset (full budget saturation
   in the last 16 steps), 5,000 patterns → zero-fill **61/5,000**,
   exactly equal to the independently counted patterns whose ETH prints
-  contain no consecutive pair. For comparison the previous
-  strongest-asset design scored 0/5,000 on the no-BTC sweep but failed
+  contain no consecutive pair — per trial, not just in aggregate:
+  `checks` asserts zero per-trial mismatches between zero-fill and the
+  no-consecutive-pair condition on every sweep. For comparison the
+  previous strongest-asset design, run on the same sweeps in
+  `validate.py checks`, scored 0/1,000 on the no-BTC sweep but failed
   the adversarial legal pattern above, and 4/5,000 on the saturated
   BTC sweep: it trades a provable guarantee for better average luck
   under saturation. The lock is shipped because eligibility is binary
@@ -131,12 +144,15 @@ remaining lines act.
   candle robustness (uniform −10% window, whole steps missing i.i.d. at
   p=0.40, 500 patterns, seeds 300000+; `validate.py calibration`):
 
-  | insure/urgent | prior | equal | zero-trade at p=0.40 |
+  (`insure_urgent` is not swept: it is a dead parameter on the shipped
+  ETH-lock path, gating only the lock-off ablation, so sweeping it
+  produced duplicate identical rows.)
+
+  | insure_step | prior | equal | zero-trade at p=0.40 |
   |---|---|---|---|
-  | **272/276** | 0.9935 | 0.9804 | **8/500 = 1.60%** |
-  | 274/278 | 0.9937 | 0.9805 | 11/500 = 2.20% |
-  | 276/279 | 0.9937 | 0.9806 | 21/500 = 4.20% |
-  | 276/283 | 0.9937 | 0.9806 | 21/500 = 4.20% |
+  | **272** | 0.9935 | 0.9804 | **8/500 = 1.60%** |
+  | 274 | 0.9937 | 0.9805 | 11/500 = 2.20% |
+  | 276 | 0.9937 | 0.9806 | 21/500 = 4.20% |
 
   Later timing gains 0.0002 of prior-weighted calibration mean and more
   than doubles the zero-trade rate under missing candles; robustness wins
@@ -243,12 +259,16 @@ score **1.025883 BTC**, 8 trades, 0 rejected.
 uniform −28.7% → 1 trade, 0.9907; flat → 1 trade, 0.9976; ETH-lock
 ignores a strong SOL and retries after a missing ETH fill candle;
 adversarial 11-drop legal pattern → lock fills, previous design zero
-trades; legal random patterns → zero-fill 0/1,000 with no BTC missing and
+trades; entry-guard counterexamples (alternating rejected SOL/RAY
+breakout entries blocking every ETH print, shipped parameters) → guard
+fills, guard-off zero trades with 11 rejections; legal random patterns
+→ zero-fill 0/1,000 with no BTC missing and
 0/1,000 with exactly 2 BTC steps missing, and 61/5,000 under full
 5-BTC + 5-per-asset saturation, exactly the independently counted
-no-consecutive-ETH-print remainder. Rotation and RAY-blind-spot
-regressions assert exact rejection counts and buy assets, with lock-off
-sensitivity controls that must differ.
+no-consecutive-ETH-print remainder with zero per-trial mismatches;
+lock-off design on the same sweeps → 0/1,000 and 4/5,000. Rotation and
+RAY-blind-spot regressions assert exact rejection counts and buy
+assets/steps, with lock-off sensitivity controls that must differ.
 **Dropped-candle checks:** practice with a whole step dropped at 50, 150
 or 200, three whole steps dropped, five contiguous whole steps dropped
 (195–199), or single ETH/SOL lines dropped still scores 1.0259 with 4 buys

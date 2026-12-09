@@ -17,7 +17,9 @@ chosen under a stated objective in STRATEGY.md). It never buys a dip, keeps
 at most one order unresolved so its ledger mirror stays exact, and secures
 itself at least one filled trade (the prize bar) even in a falling window:
 insurance opens at step 272 locked to ETH, the first line of every step,
-buying on every ETH line until one fills. It fills iff ETH prints two
+buying on every ETH line until one fills, with normal SOL/RAY entries
+held from step 271 while unfilled so a pending order cannot block an
+ETH attempt. It fills iff ETH prints two
 consecutive candles with the first in steps 272–286, which the legal
 missing-candle budgets (ETH and BTC each miss at most 5 of 288 steps)
 force whenever at most 2 BTC steps are missing in that window — zero-fill

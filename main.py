@@ -69,7 +69,16 @@
 #     the hardening: an ETH order rejected for a missing fill candle is
 #     proven missing by the very next line (SOL) in that same step, so
 #     no attempt ever blocks a later ETH line, and every ETH print in
-#     the window is an attempt. The previous design (strongest ETH/SOL
+#     the window is an attempt. Normal SOL/RAY breakout entries are
+#     also held from step INSURE_STEP-1 while no trade has filled: a
+#     pending SOL/RAY order decided at step 271+ would block the next
+#     step's ETH line, and alternating SOL/RAY entries rejected for
+#     missing fill candles can block every ETH print in the window
+#     (legal patterns, five missing candles per asset, no BTC step
+#     missing, ETH printing consecutive pairs, still zero trades;
+#     regression tests in validate.py). Guarding only the insurance
+#     path itself was not enough; every entry path that can block the
+#     guarantee is guarded. The previous design (strongest ETH/SOL
 #     from the previous completed step's snapshot, first line seen from
 #     step 276; kept behind insure_eth_lock=False for the calibration
 #     comparison in validate.py) had blind spots: a SOL/RAY attempt
@@ -162,6 +171,10 @@ PARAMS = {
     "insure_urgent": 276,  # ablation path only: first line seen from here;
                         # shipped ETH-lock attempts every ETH line 272-286
     "insure_eth_lock": True,  # insurance buys FIRST_ASSET only (see header)
+    "insure_entry_guard": True,  # hold normal non-ETH entries from
+                        # insure_step-1 while unfilled, so a pending
+                        # SOL/RAY order cannot block ETH attempts;
+                        # False is the sensitivity-control ablation
     "insure_avoid_ray": True,  # ablation path only (eth_lock off): planned
                         # winner is ETH/SOL; last-line asset only urgent
     "close_ago_max_back": 8,  # lookback hole tolerance (see _close_ago);
@@ -280,10 +293,14 @@ class Bot:
             was_insurance = pend.get("insurance")
             self.pending = None
             # An insurance buy rejected this way must not waste the
-            # step: replan onto this very line so the insurance branch
-            # below retries at once (fill next candle) instead of
-            # waiting for the next snapshot.
-            self.insurance_plan = (asset, self.step) if was_insurance else None
+            # step. On the ablation path, replan onto this very line
+            # so the insurance branch below retries at once (fill next
+            # candle) instead of waiting for the next snapshot. On the
+            # shipped ETH-lock path decide() never reads the plan (the
+            # attempt rule is asset-based), so writing it would be a
+            # dead write; the same ETH line retries via that rule.
+            self.insurance_plan = (asset, self.step) \
+                if was_insurance and not self.p["insure_eth_lock"] else None
             return
         if pend["side"] == "buy":
             q = (_after_fee(pend["amount"]) * PBTC) // open_
@@ -392,9 +409,11 @@ class Bot:
             self.brake_streak = 0
 
     def _plan_insurance(self, step, prev_step, min_index=0):
-        """Plan this step's insurance attempt. Shipped path: ETH-lock
-        (FIRST_ASSET only, and only when its line is still ahead).
-        Ablation path: strongest asset from the previous completed
+        """Plan this step's insurance attempt. Shipped path: ETH-lock;
+        decide() attempts on every FIRST_ASSET line by asset alone and
+        never reads a plan, so this writes nothing there (a persisted
+        plan would be dead state). Ablation path: strongest asset
+        from the previous completed
         step's snapshot (closes aligned to prev_step), persisted for
         this step, never re-picked mid-step from mixed-time closes.
         On a same-step replan, min_index is the current line's position
@@ -411,11 +430,9 @@ class Bot:
         if self.insurance_plan is not None:
             return
         if p["insure_eth_lock"]:
-            # Locked to the first-line asset. On a same-step replan
-            # (min_index > 0) that line has already passed, so there is
-            # no plan for this step; the next ETH line is the attempt.
-            if min_index == 0:
-                self.insurance_plan = (FIRST_ASSET, step)
+            # Locked to the first-line asset; the attempt rule in
+            # decide() is asset-based and reads no plan, at any
+            # min_index. The next ETH line is the attempt.
             return
         # Planned winner avoids RAY when ETH/SOL are candidates: RAY is
         # the last line of the step, so a pending RAY order rejected for
@@ -614,6 +631,21 @@ class Bot:
                 return self._sell(asset, 100, t)
             if self.trail_streak.get(asset, 0) >= p["exit_confirm"]:
                 return self._sell(asset, 100, t)
+            return HOLD
+
+        # Insurance entry guard: while no trade has filled, a normal
+        # SOL/RAY entry decided at step insure_step-1 or later leaves a
+        # pending order blocking the next step's ETH insurance attempt,
+        # and alternating rejected SOL/RAY entries can block every ETH
+        # print in the window (legal counterexamples in validate.py).
+        # Hold non-ETH entries there; ETH entries are themselves
+        # attempts and cannot block a later ETH line. Once any trade
+        # fills the guard lifts. Zero measured score cost on practice,
+        # calibration and holdout (validate.py).
+        if (p["insure_eth_lock"] and p["insure_entry_guard"]
+                and self.filled_trades == 0
+                and self.step >= p["insure_step"] - 1
+                and asset != FIRST_ASSET):
             return HOLD
 
         # Entries: decisive breakout above the slow average, still rising.
