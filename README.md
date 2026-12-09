@@ -16,12 +16,15 @@ equity-drawdown brake, and a 41% aggregate exposure cap (20% per position,
 chosen under a stated objective in STRATEGY.md). It never buys a dip, keeps
 at most one order unresolved so its ledger mirror stays exact, and secures
 itself at least one filled trade (the prize bar) even in a falling window:
-insurance opens at step 272 (planned ETH/SOL winner, same-step replan if
-its candle is missing) and turns urgent at step 276, which fills in every
-legal window tested (at most 5 missing candles per asset; 0 zero-fill in
-1,000 random legal patterns in validate.py) — with one stated limit
-outside that bound: some asset must print two consecutive candles in steps
-272–287 for any order to fill. Missing candles do not blind it: the
+insurance opens at step 272 locked to ETH, the first line of every step,
+buying on every ETH line until one fills. It fills iff ETH prints two
+consecutive candles with the first in steps 272–286, which the legal
+missing-candle budgets (ETH and BTC each miss at most 5 of 288 steps)
+force whenever at most 2 BTC steps are missing in that window — zero-fill
+0/1,000 random legal patterns with no BTC missing and 0/1,000 with exactly
+2, in validate.py. The exact remainder beyond that bound (ETH prints
+isolated by ETH/BTC missing steps; 61/5,000 under full 5+5 budget
+saturation) is stated and tested in STRATEGY.md, not claimed away. Missing candles do not blind it: the
 slow average tolerates holes in its window instead of requiring an
 unbroken 192 closes. See [STRATEGY.md](STRATEGY.md) for the
 full write-up and [validate.py](validate.py) for the deterministic

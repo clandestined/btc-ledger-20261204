@@ -62,35 +62,43 @@
 #     loses the exit forever if the sell is rejected for a missing candle.
 #   * INSURANCE: the bar for a prize is at least one filled trade of the
 #     bot's own; forced final liquidation does not count. If no trade has
-#     filled by step INSURE_STEP (272), the bot buys 20% of the ETH/SOL
-#     asset with the strongest 48-step return and holds it to the end
-#     (exits skipped, the equity brake still applies). The winner is
-#     chosen from the previous COMPLETED step's snapshot and persisted
-#     for the whole next step, then bought on that asset's line.
-#     (Choosing afresh on each line from mixed-time closes never buys in
-#     a falling market: the asset whose line has not arrived yet always
-#     looks strongest, so the "winner" rotates away from every line that
-#     could act on it.) RAY is avoided as planned winner: it is the last
-#     line of the step, so a pending RAY order rejected for a missing
-#     fill candle cannot be detected same-step and blocks ETH/SOL for
-#     that step. If the planned asset has no candle that step, a later
-#     asset's line proves it missing and the bot replans same-step among
-#     assets whose line is still ahead (falling back to that line if it
-#     is ETH/SOL); if the order is rejected for a missing next candle,
-#     it replans and retries; from step INSURE_URGENT (276) it buys the
-#     first asset line it sees. 15 attempt steps (272-286): earlier than
-#     the previous 276/283 timing, which measured a hair better on
-#     calibration mean but more than double the zero-trade rate under
-#     missing candles and could finish legal windows (at most 5 missing
-#     candles per asset) with zero trades. Robustness wins that trade:
-#     a zero-trade window scores no prize. It is not an absolute
-#     guarantee outside the legal bound: an order fills only if its
-#     asset prints the next candle too, so if no asset prints two
-#     consecutive candles inside steps 272-287, no order can fill and
-#     no bot could trade; the docs state that limit.
+#     filled by step INSURE_STEP (272), the bot buys 20% of ETH -- the
+#     first line of every step -- on every ETH line in steps 272-286
+#     until one fills, and holds it to the end (exits skipped, the
+#     equity brake still applies). Locking to the first-line asset is
+#     the hardening: an ETH order rejected for a missing fill candle is
+#     proven missing by the very next line (SOL) in that same step, so
+#     no attempt ever blocks a later ETH line, and every ETH print in
+#     the window is an attempt. The previous design (strongest ETH/SOL
+#     from the previous completed step's snapshot, first line seen from
+#     step 276; kept behind insure_eth_lock=False for the calibration
+#     comparison in validate.py) had blind spots: a SOL/RAY attempt
+#     rejected at its fill step could block the remaining lines of that
+#     step, and an adversarial legal pattern (11 missing candles, at
+#     most 5 per asset, no BTC candle missing) finished with zero
+#     trades. With the lock the guarantee is exact and provable: the
+#     insurance trade fills iff ETH prints two consecutive candles with
+#     the first in steps 272-286. In a graded window ETH and BTC each
+#     miss at most 5 of 288 steps (RULES.txt), so with no BTC candle
+#     missing in steps 272-287 ETH prints at least 11 of those 16
+#     steps, which forces a consecutive pair: fill guaranteed. With
+#     BTC candles missing in the window the guarantee holds while ETH
+#     prints a consecutive pair, which the budgets still force when at
+#     most 2 BTC steps are missing there; beyond that an adversarial
+#     pattern can isolate every ETH print (ETH absent on every odd
+#     step, split between ETH-missing and BTC-missing) and no ETH
+#     order can fill. That remainder is characterised exactly in
+#     STRATEGY.md, not claimed away. 15 attempt steps (272-286):
+#     earlier than the previous 276/283 timing, which measured a hair
+#     better on calibration mean but more than double the zero-trade
+#     rate under missing candles. Robustness wins that trade: a
+#     zero-trade window scores no prize.
 #   * BRAKE: if tracked equity at completed steps falls BRAKE below its
 #     peak for BRAKE_CONFIRM completed steps running, it sells every
-#     position (one order at a time) and stops entering for COOLDOWN steps,
+#     position (one order at a time) and stops entering for the trigger
+#     step plus COOLDOWN following steps (25 decision steps at the
+#     shipped COOLDOWN=24; the brake lifts at the transition into the
+#     step after braking_until),
 #     then re-arms with the peak reset to current equity. The streak counts
 #     completed steps once each, never lines: two asset lines inside one
 #     timestamp are one step of evidence, not two. The brake is a slide
@@ -119,7 +127,9 @@ STEP_MS = 15 * 60_000
 PBTC = 10 ** 12
 FEE_BPS = 30
 BPS = 10_000
-UNIVERSE = ("ETH", "SOL", "RAY")
+UNIVERSE = ("ETH", "SOL", "RAY")  # line order each step (RULES.txt)
+FIRST_ASSET = UNIVERSE[0]  # ETH: first line, insurance lock target
+LAST_ASSET = UNIVERSE[-1]  # RAY: last line, rejection blind spot
 LAST_STEP = 287  # orders decided here cannot fill
 # The final window's first candle closes 2026-12-11T12:15Z (RULES.txt).
 # When input timestamps fall in that window the step index is absolute, so
@@ -146,10 +156,16 @@ PARAMS = {
     "max_exposure_pct": 41,  # aggregate position value cap, % of equity
     "brake": 0.03,      # completed-step equity drawdown that triggers brake
     "brake_confirm": 2,  # ... holding for this many completed steps running
-    "cooldown": 24,     # brake length in steps (6h)
+    "cooldown": 24,     # brake spans trigger step + this many following
+                        # steps (25 decision steps), then lifts
     "insure_step": 272,  # if no trade has filled by this step, plan insurance
-    "insure_urgent": 276,  # from here, buy first asset line seen if unfilled
-    "insure_avoid_ray": True,  # planned winner is ETH/SOL; RAY only urgent
+    "insure_urgent": 276,  # ablation path only: first line seen from here;
+                        # shipped ETH-lock attempts every ETH line 272-286
+    "insure_eth_lock": True,  # insurance buys FIRST_ASSET only (see header)
+    "insure_avoid_ray": True,  # ablation path only (eth_lock off): planned
+                        # winner is ETH/SOL; last-line asset only urgent
+    "close_ago_max_back": 8,  # lookback hole tolerance (see _close_ago);
+                        # ablation value 4 fails the outage regression
     "ignore_dust_cap": False,  # ablation: exclude dust from cap accounting
     "tp_no_reentry_until_reset": False,  # ablation: full-exit TP, no
                         # re-entry until the entry streak resets
@@ -195,10 +211,11 @@ class Bot:
         self.braking_until = -1  # step index; -1 means not braking
         self.brake_streak = 0    # completed steps equity sat under the line
         self.filled_trades = 0   # fills of the bot's own orders (prize bar)
-        self.insurance_plan = None  # (asset, step) persisted winner
+        self.insurance_plan = None  # (asset, step) persisted insurance plan
         self.tp_blocked = set()  # ablation: assets barred from re-entry
                                  # after a full-exit TP until streak reset
         self.origin_t = None
+        self.prev_completed_step = -1  # last step before the current one
         self.step = -1
         self.last_t = None
 
@@ -232,12 +249,16 @@ class Bot:
             return None
         return sum(vals) / len(vals)
 
-    def _close_ago(self, asset, steps_ago, max_back=8):
+    def _close_ago(self, asset, steps_ago, max_back=None):
         """Close `steps_ago` steps before the current step, tolerating a
-        missing candle by looking further back. max_back=8 covers a
-        legal 5-step contiguous outage covering the target and the four
-        steps behind it (max_back=4 returned None there and delayed or
-        dropped entries). None if absent."""
+        missing candle by looking further back. max_back=8 (the shipped
+        close_ago_max_back) covers a legal 5-step contiguous outage
+        covering the target and the four steps behind it (max_back=4
+        returned None there and delayed the entry a step; the outage
+        regression in validate.py asserts the on-time entry step and
+        fails at max_back=4). None if absent."""
+        if max_back is None:
+            max_back = self.p["close_ago_max_back"]
         cs = self.closes.get(asset, {})
         target = self.step - steps_ago
         for s in range(target, target - max_back - 1, -1):
@@ -340,6 +361,7 @@ class Bot:
             self.insurance_plan = None
 
         if prev_step >= 0:
+            self.prev_completed_step = prev_step
             self._evaluate_brake(step, prev_step)
             self._plan_insurance(step, prev_step)
         self.step = step
@@ -370,13 +392,17 @@ class Bot:
             self.brake_streak = 0
 
     def _plan_insurance(self, step, prev_step, min_index=0):
-        """Pick the insurance winner from the previous completed step's
-        snapshot (all closes aligned to prev_step) and persist it for this
-        step. Never re-picked mid-step from mixed-time closes. On a
-        same-step replan, min_index is the current line's position in
-        UNIVERSE order: assets whose line already passed this step are
-        excluded, or the replan can re-pick an asset that cannot act
-        until next step and waste the attempt."""
+        """Plan this step's insurance attempt. Shipped path: ETH-lock
+        (FIRST_ASSET only, and only when its line is still ahead).
+        Ablation path: strongest asset from the previous completed
+        step's snapshot (closes aligned to prev_step), persisted for
+        this step, never re-picked mid-step from mixed-time closes.
+        On a same-step replan, min_index is the current line's position
+        in UNIVERSE order: assets whose line already passed this step
+        are excluded, or the replan can re-pick an asset that cannot
+        act until next step and waste the attempt. prev_step is the
+        previous completed step, which may be earlier than step-1 when
+        whole steps are missing."""
         p = self.p
         if step < p["insure_step"] or step >= LAST_STEP:
             return
@@ -384,13 +410,20 @@ class Bot:
             return
         if self.insurance_plan is not None:
             return
+        if p["insure_eth_lock"]:
+            # Locked to the first-line asset. On a same-step replan
+            # (min_index > 0) that line has already passed, so there is
+            # no plan for this step; the next ETH line is the attempt.
+            if min_index == 0:
+                self.insurance_plan = (FIRST_ASSET, step)
+            return
         # Planned winner avoids RAY when ETH/SOL are candidates: RAY is
         # the last line of the step, so a pending RAY order rejected for
         # a missing fill candle cannot be detected same-step and blocks
         # ETH/SOL for that whole step (the RAY blind spot). RAY is still
         # bought in the urgent phase if it is the first line seen.
         candidates = [a for a in UNIVERSE[min_index:]
-                      if not (p["insure_avoid_ray"] and a == "RAY")]
+                      if not (p["insure_avoid_ray"] and a == LAST_ASSET)]
         best, best_roc = None, None
         for a in candidates:
             cs = self.closes.get(a, {})
@@ -450,18 +483,18 @@ class Bot:
         # (RULES.txt), so a later asset's line at the pending order's due
         # step proves the pending asset's candle is missing and the
         # grader rejected the order. Expire it now instead of blocking
-        # the rest of the step (an insurance buy decided at step 285
-        # whose asset vanished at 286 used to block SOL/RAY at 286 and
-        # leave no fillable step). Replan insurance from the completed
-        # snapshot so this step can still act; in the urgent phase the
-        # insurance branch buys the first line seen regardless of plan.
+        # the rest of the step (a buy decided at step 285 whose asset
+        # vanished at 286 used to block SOL/RAY at 286 and leave no
+        # fillable step). Replan insurance from the previous completed
+        # step so this step can still act on the ablation path; under
+        # ETH-lock the next ETH line is the attempt.
         if (self.pending is not None
                 and t == self.pending["t"] + STEP_MS
                 and UNIVERSE.index(asset)
                 > UNIVERSE.index(self.pending["asset"])):
             self.pending = None
             self.insurance_plan = None
-            self._plan_insurance(step, step - 1,
+            self._plan_insurance(step, self.prev_completed_step,
                                  min_index=UNIVERSE.index(asset))
 
         # Settle the pending order if this is its asset at its due step.
@@ -521,36 +554,43 @@ class Bot:
                 return self._sell(asset, 100, t)
             return HOLD
 
-        # Planned insurance asset missing this step, proven by a later
+        # Ablation path only: planned insurance asset missing this
+        # step, proven by a later
         # asset's line (ETH, SOL, RAY order): replan same-step from the
         # completed snapshot among assets whose line is still ahead, or
         # fall back to this line (ETH/SOL only; a planned-phase RAY buy
         # would reintroduce the RAY blind spot). Without this the whole
         # step was wasted waiting for a candle that never came.
-        if (self.filled_trades == 0 and self.step >= p["insure_step"]
+        if (not p["insure_eth_lock"]
+                and self.filled_trades == 0 and self.step >= p["insure_step"]
                 and self.step < p["insure_urgent"]
                 and self.insurance_plan is not None
                 and self.insurance_plan[1] == self.step
                 and UNIVERSE.index(asset)
                 > UNIVERSE.index(self.insurance_plan[0])):
             self.insurance_plan = None
-            self._plan_insurance(self.step, self.step - 1,
+            self._plan_insurance(self.step, self.prev_completed_step,
                                  min_index=UNIVERSE.index(asset))
-            if self.insurance_plan is None and asset != "RAY":
+            if self.insurance_plan is None and asset != LAST_ASSET:
                 self.insurance_plan = (asset, self.step)
 
-        # Insurance trade (see header): persisted winner on its line, or
-        # any line once urgent. Retries happen via replanning after a
-        # missing-candle rejection expires the pending order. If no plan
-        # exists (snapshot had no ETH/SOL candidate), an ETH/SOL line in
-        # the planned phase is itself the attempt rather than a wasted
-        # step.
+        # Insurance trade (see header). Shipped path (eth_lock): every
+        # FIRST_ASSET line in the window is an attempt, so a rejection
+        # (proven same-step by the next line) never blocks a later
+        # attempt. Ablation path: persisted winner on its line, any
+        # line once urgent, or an ETH/SOL line as fallback when no plan
+        # exists.
         if self.filled_trades == 0 and self.step >= p["insure_step"]:
-            planned = (self.insurance_plan is not None
-                       and self.insurance_plan == (asset, self.step))
-            urgent = self.step >= p["insure_urgent"]
-            fallback = self.insurance_plan is None and asset != "RAY"
-            if (planned or urgent or fallback) and not in_position:
+            if p["insure_eth_lock"]:
+                attempt = asset == FIRST_ASSET
+            else:
+                planned = (self.insurance_plan is not None
+                           and self.insurance_plan == (asset, self.step))
+                urgent = self.step >= p["insure_urgent"]
+                fallback = (self.insurance_plan is None
+                            and asset != LAST_ASSET)
+                attempt = planned or urgent or fallback
+            if attempt and not in_position:
                 want = (equity * 20) // 100
                 if 0 < want <= self.btc:
                     self.pending = {"asset": asset, "side": "buy", "t": t,
@@ -637,7 +677,12 @@ def main():
             asset = c["asset"]
             if not isinstance(asset, str):
                 raise ValueError("asset")
-            t = int(c["t"])  # non-int t must hold, not crash decide()
+            # t must be a JSON integer: bool is an int subclass and a
+            # float would silently truncate, so both hold, as do
+            # strings/null; a bad t must never crash or shift decide().
+            if type(c["t"]) is not int:
+                raise ValueError("t")
+            t = c["t"]
             o = int(c["open"])
             h = int(c["high"])
             l = int(c["low"])
