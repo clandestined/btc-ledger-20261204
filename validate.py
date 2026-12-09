@@ -11,7 +11,7 @@ grader's ledger, plus hard checks for the failure modes that matter:
   * insurance: uniform -10% / -28.7% / flat windows must still produce at
     least one filled own trade (the prize bar), including when the planned
     insurance asset's candle goes missing and the order must retry, and
-    under end-of-window missing-candle patterns (steps 276-287) up to the
+    under end-of-window missing-candle patterns (steps 272-287) up to the
     stated limit: some asset must print two consecutive candles inside
     the insurance window for any order to fill;
   * take-profit: a TP sell rejected for a missing candle must retry and
@@ -34,9 +34,16 @@ grader's ledger, plus hard checks for the failure modes that matter:
   * gap: a -40% one-candle gap after a rally (drawdown is bounded by the
     exposure cap, not by the brake, which can only react afterwards).
 
-Seed discipline: calibration seeds (20000s) are for choosing between
-parameter variants; holdout seeds (90000s) are reported only, never tuned
-on. Practice-window replay needs the kit dataset: pass --kit <kit-dir>.
+Seed discipline: calibration window seeds (base 20000, 30/regime, seeds
+20000-49333) are for choosing between parameter variants; holdout window
+seeds (base 200000, 30/regime, seeds 200000-229333) are reported only,
+never tuned on. The ranges are provably disjoint and checks() asserts it:
+an earlier 1,100-window sweep at seed_base=20000 with 110/regime reached
+seed 129333 and silently overlapped the old 90000s holdout 300/300, so
+every number in STRATEGY.md/README.md is now reproduced by a command in
+this file on disjoint seeds. Insurance-robustness missing-pattern seeds
+(base 300000) are likewise disjoint. Practice-window replay needs the
+kit dataset: pass --kit <kit-dir>.
 
 Usage:
   python3 validate.py checks
@@ -49,6 +56,7 @@ import hashlib
 import json
 import random
 import statistics
+import subprocess
 import sys
 from pathlib import Path
 
@@ -61,6 +69,27 @@ STEP_MS = 15 * 60_000
 BASE_T = 1796084100000  # practice first close; synthetic windows reuse it
 VOLS = {"ETH": 0.0031, "SOL": 0.0037, "RAY": 0.0046}  # practice-measured
 SCALE = {"ETH": 0.028, "SOL": 0.0012, "RAY": 0.000023}
+CALIBRATION_SEED_BASE = 20000
+CALIBRATION_SEEDS = 30
+HOLDOUT_SEED_BASE = 200000
+HOLDOUT_SEEDS = 30
+ROBUSTNESS_SEED_BASE = 300000
+
+
+def seed_set(seed_base, seeds_per_regime):
+    """Every window seed evaluate() will use at this base/size."""
+    return {seed_base + 1000 * s + 37 * i
+            for s in range(seeds_per_regime) for i in range(10)}
+
+
+def assert_seed_disjointness():
+    calib = seed_set(CALIBRATION_SEED_BASE, CALIBRATION_SEEDS)
+    hold = seed_set(HOLDOUT_SEED_BASE, HOLDOUT_SEEDS)
+    robust = set(range(ROBUSTNESS_SEED_BASE, ROBUSTNESS_SEED_BASE + 1000))
+    assert not (calib & hold), "calibration/holdout seed overlap"
+    assert not (calib & robust) and not (hold & robust)
+    assert max(calib) < min(hold) < ROBUSTNESS_SEED_BASE
+    return calib, hold
 
 
 # ---------------------------------------------------------------- engine
@@ -87,6 +116,7 @@ class Engine:
         self.trades = 0
         self.rejected = 0
         self.pending = []
+        self.max_positions = 0
 
     def equity(self):
         return self.btc + sum(_value(q, self.latest[a])
@@ -99,6 +129,9 @@ class Engine:
             for cd in step:
                 self.latest[cd["asset"]] = cd["c"]
                 self._decide(k, cd, decide(cd), k == last)
+            self.max_positions = max(
+                self.max_positions,
+                sum(1 for q in self.qty.values() if q > 0))
             self.curve.append(self.equity())
         self.rejected += len(self.pending)
         self.pending = []
@@ -141,7 +174,7 @@ class Engine:
         opens = {cd["asset"]: cd["o"] for cd in step}
         for p in self.pending:
             open_ = opens.get(p["asset"])
-            if open_ is None:
+            if open_ is None or open_ <= 0:
                 self.rejected += 1
                 continue
             if p["side"] == "buy":
@@ -310,26 +343,31 @@ def window_for(regime, seed):
 def evaluate(params, seed_base, seeds_per_regime):
     rows = {}
     for i, regime in enumerate(REGIMES):
-        scores, dds, trades, zero = [], [], [], 0
+        scores, dds, trades, zero, two_pos = [], [], [], 0, 0
         for s in range(seeds_per_regime):
             steps = window_for(regime, seed_base + 1000 * s + 37 * i)
-            r, _, _ = run_bot(steps, params)
+            r, _, eng = run_bot(steps, params)
             scores.append(r["score"])
             dds.append(r["dd"])
             trades.append(r["trades"])
             zero += 1 if r["trades"] == 0 else 0
+            two_pos += 1 if eng.max_positions >= 2 else 0
         rows[regime] = {
             "mean": statistics.mean(scores),
             "worst": min(scores),
             "dd": statistics.mean(dds),
             "trades": statistics.mean(trades),
             "zero_fill": zero,
+            "two_pos": two_pos,
+            "worst_dd": max(dds),
         }
     rows["_overall"] = {
         "mean": statistics.mean(r["mean"] for r in rows.values()),
         "worst_regime_mean": min(r["mean"] for r in rows.values()),
         "worst_seed": min(r["worst"] for r in rows.values()),
         "zero_fill": sum(r["zero_fill"] for r in rows.values()),
+        "two_pos": sum(r["two_pos"] for r in rows.values()),
+        "worst_dd": max(r["worst_dd"] for r in rows.values()),
     }
     return rows
 
@@ -347,9 +385,28 @@ def print_rows(title, rows):
           f"worst_seed={o['worst_seed']:.4f} zero_fill={o['zero_fill']}")
 
 
+def insurance_robustness(params, p_missing=0.40, n=500):
+    """Zero-trade rate on a uniform -10% window with whole steps missing
+    i.i.d. at p_missing (missing-pattern seeds base 300000, disjoint from
+    calibration/holdout). Whole-step holes are the harsh case: no line
+    that step can attempt an insurance buy."""
+    base = uniform(-0.10)
+    zero = 0
+    for s in range(n):
+        rng = random.Random(ROBUSTNESS_SEED_BASE + s)
+        steps = [[] if rng.random() < p_missing else step for step in base]
+        r, _, _ = run_bot(steps, params)
+        zero += 1 if r["trades"] == 0 else 0
+    return zero, n
+
+
 # ---------------------------------------------------------------- checks
 def checks(kit_dir=None):
     ok = True
+    calib, hold = assert_seed_disjointness()
+    print(f"seed disjointness: calibration {min(calib)}-{max(calib)} "
+          f"({len(calib)} windows) vs holdout {min(hold)}-{max(hold)} "
+          f"({len(hold)} windows), overlap 0 OK")
     for name, steps in [("uniform -10%", uniform(-0.10)),
                         ("uniform -28.7%", uniform(-0.287)),
                         ("uniform flat", uniform(0.0)),
@@ -360,21 +417,26 @@ def checks(kit_dir=None):
         print(f"insurance {name}: trades={r['trades']} "
               f"score={r['score']:.4f} {'OK' if good else 'FAIL'}")
 
-    # Planned insurance asset missing on its planned step and the next:
-    # winner in this uniform fall is RAY; drop RAY lines at steps
-    # 276-278, the bot must replan/retry and still fill.
-    steps = uniform(-0.10)
+    # Planned insurance asset missing on its planned step: ETH has the
+    # strongest 48-step return (+1%, below the entry threshold, so no
+    # normal trade), SOL/RAY flat. Drop ETH at step 272; the SOL line
+    # must prove it missing, replan same-step, buy SOL at 272, fill 273.
+    closes = {"ETH": [1.0] * 224
+              + [1.0 + 0.01 * (k - 223) / 48 for k in range(224, 288)],
+              "SOL": [1.0] * 288, "RAY": [1.0] * 288}
+    steps = _steps_from_closes(closes)
     steps = [[cd for cd in step
-              if not (cd["asset"] == "RAY" and 276 <= k <= 278)]
+              if not (cd["asset"] == "ETH" and k == 272)]
              for k, step in enumerate(steps)]
     r, _, _ = run_bot(steps)
-    good = r["trades"] >= 1
+    good = r["trades"] >= 1 and r["rejected"] == 0
     ok &= good
-    print(f"insurance RAY missing 276-278: trades={r['trades']} "
+    print(f"insurance planned ETH missing 272, same-step replan SOL: "
+          f"trades={r['trades']} rejected={r['rejected']} "
           f"score={r['score']:.4f} {'OK' if good else 'FAIL'}")
 
-    # End-of-window missing patterns (steps 276-287). Insurance opens at
-    # 276 (planned winner) and turns urgent at 283 (first line seen), so
+    # End-of-window missing patterns (steps 272-287). Insurance opens at
+    # 272 (planned ETH/SOL winner) and turns urgent at 276 (first line), so
     # these patterns must still fill; the two documented limits must not
     # (no asset prints two consecutive candles, so nothing can fill).
     def drop_pattern(drop):
@@ -383,32 +445,24 @@ def checks(kit_dir=None):
                 for k, step in enumerate(steps)]
 
     patterns = [
-        ("winner RAY missing 276-287",
-         {(k, "RAY") for k in range(276, 288)}, True),
-        ("ETH+SOL missing 276-287, RAY present",
-         {(k, a) for k in range(276, 288) for a in ("ETH", "SOL")}, True),
-        # No lines at all until urgent step 283, fill at 284, then
-        # total blackout: the urgent buy on the first line seen lands.
-        ("all missing 276-282 and 285-287",
-         {(k, a) for k in list(range(276, 283)) + list(range(285, 288))
+        ("winner SOL missing 272-287, ETH fills",
+         {(k, "SOL") for k in range(272, 288)}, True),
+        ("ETH+SOL missing 272-287, RAY urgent fill",
+         {(k, a) for k in range(272, 288) for a in ("ETH", "SOL")}, True),
+        # No lines until urgent step 276, fill at 277, then blackout.
+        ("all missing 272-275 and 278-287",
+         {(k, a) for k in list(range(272, 276)) + list(range(278, 288))
           for a in UNIVERSE}, True),
-        # No lines until urgent phase, first fill step holed: buy at
-        # 283 rejected (284 missing), buy at 285 fills at 286.
-        ("all missing 276-282 and 284 (urgent retry)",
-         {(k, a) for k in list(range(276, 283)) + [284]
+        # Urgent buy at 276 rejected (277 missing), retry fills at 279.
+        ("all missing 272-275 and 277 (urgent retry)",
+         {(k, a) for k in list(range(272, 276)) + [277]
           for a in UNIVERSE}, True),
-        # Planned-phase retries: winner RAY missing, then fill steps
-        # holed; replans must still land a fill before the end.
-        ("RAY missing 276-287 and all missing 280/282",
-         {(k, "RAY") for k in range(276, 288)}
-         | {(k, a) for k in (280, 282) for a in UNIVERSE}, True),
         # Documented limits: no asset prints two consecutive candles in
         # the insurance window, so no order can fill for any bot.
-        ("LIMIT all missing 276-283 and 285-287 (one isolated candle)",
-         {(k, a) for k in list(range(276, 284)) + list(range(285, 288))
-          for a in UNIVERSE}, False),
-        ("LIMIT all missing every odd step 277-287",
-         {(k, a) for k in range(277, 288, 2) for a in UNIVERSE}, False),
+        ("LIMIT all missing 272-286 (one isolated candle at 287)",
+         {(k, a) for k in range(272, 287) for a in UNIVERSE}, False),
+        ("LIMIT all missing every odd step 273-287",
+         {(k, a) for k in range(273, 288, 2) for a in UNIVERSE}, False),
     ]
     for name, drop, should_fill in patterns:
         r, _, _ = run_bot(drop_pattern(drop))
@@ -416,6 +470,59 @@ def checks(kit_dir=None):
         ok &= good
         print(f"insurance pattern {name}: trades={r['trades']} "
               f"rejected={r['rejected']} {'OK' if good else 'FAIL'}")
+
+    # LEGAL windows: at most 5 missing candles per asset (the graded
+    # bound). Every pattern below respects it and must fill at least
+    # once. The previous 276/283 timing could finish these with zero
+    # trades; 272/276 plus planned-phase same-step replan and RAY
+    # avoidance is the fix.
+    legal_patterns = [
+        # Fill-step rotation: ETH/SOL alternately missing on each
+        # other's fill step, budgets exhausted by step 282, fill lands.
+        ("legal rotation ETH odd/SOL even fill-step holes",
+         {(k, "ETH") for k in (273, 275, 277, 279, 281)}
+         | {(k, "SOL") for k in (274, 276, 278, 280, 282)}),
+        # Planned winner SOL missing its whole planned phase.
+        ("legal planned SOL missing 272-276",
+         {(k, "SOL") for k in range(272, 277)}),
+        # ETH+SOL missing planned phase; RAY present but not bought
+        # planned (blind spot), ETH fallback fills after.
+        ("legal ETH+SOL missing 272-276, RAY present",
+         {(k, a) for k in range(272, 277) for a in ("ETH", "SOL")}),
+        # RAY blind spot, legal: all missing 272-275, ETH+SOL missing
+        # 276 so urgent buys RAY, RAY missing 277 blocks ETH/SOL that
+        # step, retry at 278 fills at 279.
+        ("legal RAY blind spot (urgent RAY 276, missing 277)",
+         {(k, a) for k in range(272, 276) for a in UNIVERSE}
+         | {(276, "ETH"), (276, "SOL"), (277, "RAY")}),
+        # Whole tail blackout within budget, then recovery.
+        ("legal all missing 272-276",
+         {(k, a) for k in range(272, 277) for a in UNIVERSE}),
+        ("legal all missing 283-287 (insurance already filled)",
+         {(k, a) for k in range(283, 288) for a in UNIVERSE}),
+    ]
+    for name, drop in legal_patterns:
+        assert all(sum(1 for kk, aa in drop if aa == a) <= 5
+                   for a in UNIVERSE), name
+        r, _, _ = run_bot(drop_pattern(drop))
+        good = r["trades"] >= 1
+        ok &= good
+        print(f"insurance {name}: trades={r['trades']} "
+              f"rejected={r['rejected']} {'OK' if good else 'FAIL'}")
+    # Random legal patterns: exactly 5 missing per asset in 272-287,
+    # 1000 deterministic patterns (seeds 310000+, disjoint), uniform
+    # -10% (no normal entry, insurance is the only trade).
+    zero = 0
+    for trial in range(1000):
+        rng = random.Random(310000 + trial)
+        drop = {(k, a) for a in UNIVERSE
+                for k in rng.sample(range(272, 288), 5)}
+        r, _, _ = run_bot(drop_pattern(drop))
+        zero += 1 if r["trades"] == 0 else 0
+    good = zero == 0
+    ok &= good
+    print(f"insurance legal random missing (5/asset, 1000 patterns): "
+          f"zero_fill={zero} {'OK' if good else 'FAIL'}")
 
     # Take-profit rejection regression: ETH flat, then +0.4%/step from
     # step 200. Bot buys ETH (step 206), TP sell decided step 219; drop
@@ -441,7 +548,7 @@ def checks(kit_dir=None):
           f"{'OK' if good else 'FAIL'}")
 
     # Stale-pending same-step expiry regression: no lines at all in
-    # steps 276-284, so the urgent insurance buy lands on the first line
+    # steps 272-284, so the urgent insurance buy lands on the first line
     # seen at step 285 (ETH). ETH is then missing at the due step 286
     # while SOL/RAY print at 286-287. The SOL line at 286 proves ETH's
     # candle missing (ETH, SOL, RAY order), so the dead order must
@@ -449,7 +556,7 @@ def checks(kit_dir=None):
     # the fix the stale order blocked SOL/RAY at 286, expired only at
     # the 287 transition, and the window ended with zero trades.
     steps = uniform(-0.10)
-    drop = {(k, a) for k in range(276, 285) for a in UNIVERSE}
+    drop = {(k, a) for k in range(272, 285) for a in UNIVERSE}
     drop.add((286, "ETH"))
     steps = [[cd for cd in step if (k, cd["asset"]) not in drop]
              for k, step in enumerate(steps)]
@@ -505,17 +612,18 @@ def checks(kit_dir=None):
     print(f"brake streak per completed step: one_step_no_trigger={one_step} "
           f"two_steps_trigger={two_steps} {'OK' if good else 'FAIL'}")
 
-    # Pending order expiry: insurance buy decided step 276, asset missing
-    # at the due step 277; the order must expire as rejected, not stay
-    # reserved, and insurance must replan/retry and still fill.
+    # Pending order expiry: insurance buy decided step 272 (SOL, the
+    # uniform-fall winner), SOL missing at the due step 273; the RAY
+    # line expires it same-step (no planned-phase RAY buy), ETH replans
+    # at 274 and fills at 275.
     steps = uniform(-0.10)
     steps = [[cd for cd in step
-              if not (cd["asset"] == "RAY" and k == 277)]
+              if not (cd["asset"] == "SOL" and k == 273)]
              for k, step in enumerate(steps)]
     r, _, _ = run_bot(steps)
     good = r["trades"] >= 1 and r["rejected"] >= 1
     ok &= good
-    print(f"pending expiry + insurance retry (RAY missing 277): "
+    print(f"pending expiry + insurance retry (SOL missing 273): "
           f"trades={r['trades']} rejected={r['rejected']} "
           f"{'OK' if good else 'FAIL'}")
 
@@ -564,7 +672,10 @@ def checks(kit_dir=None):
                             {(k, a) for k in (100, 150, 200)
                              for a in UNIVERSE}),
                            ("ETH line 150", {(150, "ETH")}),
-                           ("SOL line 200", {(200, "SOL")})]:
+                           ("SOL line 200", {(200, "SOL")}),
+                           ("whole steps 195-199 (5 contiguous)",
+                            {(k, a) for k in range(195, 200)
+                             for a in UNIVERSE})]:
             steps = [[cd for cd in step if (k, cd["asset"]) not in drop]
                      for k, step in enumerate(practice)]
             r, decisions, _ = run_bot(steps)
@@ -617,6 +728,81 @@ def checks(kit_dir=None):
     print(f"defensive guards (unknown asset / open<=0 / close<=0 / "
           f"streak cleanup): {'OK' if good else 'FAIL'}")
 
+    # Defensive round-5 guards, one unit check each:
+    # (a) CLI non-int t holds instead of crashing decide();
+    proc = subprocess.run(
+        [sys.executable, str(Path(__file__).parent / "main.py")],
+        input='{"asset":"ETH","t":"soon","open":1,"high":1,"low":1,'
+              '"close":1}\n'
+              '{"asset":"ETH","t":null,"open":1,"high":1,"low":1,'
+              '"close":1}\n',
+        capture_output=True, text=True, timeout=30)
+    cli_ok = proc.returncode == 0 and proc.stdout.count('"hold"') == 2
+    # (b) backward t ignored; brake streak never goes negative;
+    bot = botmod.Bot()
+    bot.decide("ETH", BASE_T + 10 * STEP_MS, PBTC, PBTC, PBTC, PBTC)
+    d = bot.decide("ETH", BASE_T + 9 * STEP_MS, PBTC, PBTC, PBTC, PBTC)
+    bot.qty["ETH"] = PBTC
+    bot.latest["ETH"] = int(0.5 * PBTC)
+    bot.btc = int(0.4 * PBTC)
+    bot.brake_streak = 0
+    bot._evaluate_brake(9, 10)
+    back_ok = d == {"action": "hold"} and bot.brake_streak >= 0
+    # (c) entry streak resets when a position closes (no same-step
+    # re-entry on the fill line);
+    bot = botmod.Bot()
+    bot.qty["ETH"] = PBTC
+    bot.latest["ETH"] = PBTC // 2
+    bot.position["ETH"] = {"peak": PBTC, "entry": PBTC, "tp_done": False,
+                           "insurance": False}
+    bot.streak["ETH"] = 7
+    bot.pending = {"asset": "ETH", "side": "sell", "t": BASE_T, "step": 0,
+                   "amount": PBTC, "insurance": False, "tp": True}
+    bot._apply_pending_fill(PBTC // 2)
+    streak_ok = "ETH" not in bot.position and bot.streak["ETH"] == 0
+    # (d) open<=0 insurance rejection replans onto the same line;
+    bot = botmod.Bot()
+    bot.step = 273
+    bot.pending = {"asset": "ETH", "side": "buy", "t": BASE_T, "step": 272,
+                   "amount": PBTC // 5, "insurance": True, "tp": False}
+    bot._apply_pending_fill(0)
+    open_ok = bot.pending is None and bot.insurance_plan == ("ETH", 273)
+    # (e) fallback roc: asset with no base is skipped, never roc=0.0
+    # beating a falling asset's real negative roc;
+    bot = botmod.Bot()
+    bot.closes["ETH"] = {200: PBTC}
+    bot.latest["ETH"], bot.latest_step["ETH"] = PBTC, 200
+    bot.closes["SOL"] = {152: PBTC, 200: int(0.9 * PBTC)}
+    bot.latest["SOL"], bot.latest_step["SOL"] = int(0.9 * PBTC), 200
+    bot._plan_insurance(272, 271)
+    roc_ok = bot.insurance_plan == ("SOL", 272)
+    # (f) _close_ago covers a legal 5-step contiguous outage.
+    bot = botmod.Bot()
+    bot.step = 206
+    bot.closes["ETH"] = {153: 12345}
+    ago_ok = bot._close_ago("ETH", 48) == 12345
+    good = cli_ok and back_ok and streak_ok and open_ok and roc_ok and ago_ok
+    ok &= good
+    print(f"defensive round-5 (cli_t={cli_ok} backward_t={back_ok} "
+          f"streak_reset={streak_ok} open0_replan={open_ok} "
+          f"roc_fallback={roc_ok} close_ago_outage={ago_ok}): "
+          f"{'OK' if good else 'FAIL'}")
+
+    # 5-step contiguous outage synthetic rally: whole steps 154-158
+    # dropped (the 48-ago base for a step-206 entry and the four steps
+    # behind it). max_back=4 returned None and delayed the entry;
+    # max_back=8 reaches step 153 and entry is on time.
+    steps = _steps_from_closes(closes)
+    steps = [[] if 154 <= k <= 158 else step
+             for k, step in enumerate(steps)]
+    r, decisions, _ = run_bot(steps)
+    buys = sum(1 for d in decisions if '"buy"' in d)
+    good = buys >= 1 and r["trades"] >= 2
+    ok &= good
+    print(f"dropped 5 contiguous steps 154-158 synthetic rally: "
+          f"buys={buys} trades={r['trades']} score={r['score']:.4f} "
+          f"{'OK' if good else 'FAIL'}")
+
     # Gap crash exposure bound, size/cap configs for the record.
     for size, cap in ((30, 60), (22, 45), (20, 41), (20, 61)):
         rows = [run_bot(synth(20000 + 1000 * s, "gap_crash"),
@@ -648,27 +834,46 @@ def calibration(kit_dir=None):
                          {"min_sma": min_sma}))
     # Exposure-cap decision set (defaults are size=20 cap=41).
     for size, cap in ((30, 45), (30, 50), (30, 60), (22, 45), (20, 40),
-                      (20, 41), (20, 61)):
+                      (20, 41), (20, 42), (21, 42), (20, 61)):
         variants.append((f"size={size} cap={cap}",
                          {"size": size, "max_exposure_pct": cap}))
-    for ins, urg in ((272, 276), (276, 283), (280, 284), (264, 272)):
+    for ins, urg in ((272, 276), (274, 278), (276, 279), (276, 283)):
         variants.append((f"insure={ins} urgent={urg}",
                          {"insure_step": ins, "insure_urgent": urg}))
-    variants.append(("tp_pct=21 full-exit TP", {"tp_pct": 21}))
+    variants.append(("insure avoid_ray=False", {"insure_avoid_ray": False}))
+    # TP-dust ablations, clean: full-exit TP sells 21% of equity and
+    # closes the position, with re-entry barred until the entry streak
+    # resets (the same-step/next-step re-entry confound, 179 confounded
+    # re-entries before, is removed; only a fresh breakout re-enters).
+    # Ignore-dust excludes <=2%-of-equity runners from cap room only.
+    variants.append(("tp_pct=21 full-exit TP",
+                     {"tp_pct": 21, "tp_no_reentry_until_reset": True}))
+    variants.append(("ignore dust in cap", {"ignore_dust_cap": True}))
+    assert_seed_disjointness()
     for name, params in variants:
-        rows = evaluate(params, seed_base=20000, seeds_per_regime=30)
+        rows = evaluate(params, seed_base=CALIBRATION_SEED_BASE,
+                        seeds_per_regime=CALIBRATION_SEEDS)
         prior = sum(REGIME_WEIGHTS[r] * rows[r]["mean"] for r in REGIMES)
         line = (f"{name:<28} prior={prior:.4f} "
                 f"calib mean={rows['_overall']['mean']:.4f} "
                 f"worst_regime={rows['_overall']['worst_regime_mean']:.4f} "
                 f"worst_seed={rows['_overall']['worst_seed']:.4f} "
-                f"zero_fill={rows['_overall']['zero_fill']}")
+                f"zero_fill={rows['_overall']['zero_fill']} "
+                f"two_pos={rows['_overall']['two_pos']}/300 "
+                f"gap_worst_dd={rows['gap_crash']['worst_dd']:.2%} "
+                f"gap_worst={rows['gap_crash']['worst']:.4f}")
         if practice:
             r, _, _ = run_bot(practice, params)
             line += (f" | practice score={r['score']:.4f} "
                      f"final={r['final']:.4f} dd={r['dd']:.2%} "
                      f"trades={r['trades']}")
         print(line)
+        if name.startswith("insure="):
+            merged = dict(botmod.PARAMS)
+            merged.update(params)
+            zero, n = insurance_robustness(merged, n=500)
+            print(f"    missing p=0.40 whole-step zero-trade: "
+                  f"{zero}/{n} = {zero / n:.2%}")
         for regime in ("early_rally", "gap_crash", "down", "chop"):
             r = rows[regime]
             print(f"    {regime:<12} mean={r['mean']:.4f} "
@@ -676,9 +881,11 @@ def calibration(kit_dir=None):
 
 
 def holdout(kit_dir=None):
-    rows = evaluate(None, seed_base=90000, seeds_per_regime=30)
-    print_rows("holdout (seeds 90000s, 30/regime, defaults, never tuned on):",
-               rows)
+    assert_seed_disjointness()
+    rows = evaluate(None, seed_base=HOLDOUT_SEED_BASE,
+                    seeds_per_regime=HOLDOUT_SEEDS)
+    print_rows("holdout (seeds 200000-229333, 30/regime, defaults, "
+               "never tuned on):", rows)
     if kit_dir:
         r, decisions, _ = run_bot(load_practice(kit_dir))
         digest = hashlib.sha1(("\n".join(decisions) + "\n").encode()).hexdigest()
